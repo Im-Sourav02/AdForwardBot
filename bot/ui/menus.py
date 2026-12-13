@@ -1,0 +1,840 @@
+"""Inline menu builders returning (text, InlineKeyboardMarkup) tuples."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from pyrogram.enums import ButtonStyle
+from pyrogram.types import InlineKeyboardMarkup
+
+from bot.ui.buttons import btn, select_btn, toggle_btn
+from bot.utils.fonts import esc
+
+
+def _truncate_label(text: str, max_len: int = 32) -> str:
+    """Shorten long channel or bot names cleanly for button labels."""
+    clean = (text or "").strip() or "Unnamed"
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 1] + "…"
+
+
+# ------------------------------------------------------------------
+# Start Menu
+# ------------------------------------------------------------------
+def start_menu() -> tuple[str, InlineKeyboardMarkup]:
+    """Build the admin-only main start menu."""
+    text = (
+        "<b>Advanced Forward & Backup Bot</b>\n\n"
+        "Select an option below to manage channels, backup accounts, "
+        "forwarding jobs, or bot settings."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Channels", "m:ch:0", style=ButtonStyle.PRIMARY),
+                btn("Accounts", "m:acc", style=ButtonStyle.PRIMARY),
+            ],
+            [
+                btn("Forward", "m:fwd", style=ButtonStyle.PRIMARY),
+                btn("Settings", "m:set", style=ButtonStyle.PRIMARY),
+            ],
+        ]
+    )
+    return text, markup
+
+
+def cancel_flow_menu(prompt_text: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Build a prompt with a single Cancel button for conversational input states."""
+    markup = InlineKeyboardMarkup(
+        [[btn("Cancel", "flow:x", style=ButtonStyle.DANGER)]]
+    )
+    return prompt_text, markup
+
+
+# ------------------------------------------------------------------
+# Channels Menu
+# ------------------------------------------------------------------
+def channels_menu(
+    channels: list[dict[str, Any]],
+    page: int,
+    total_pages: int,
+    total_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the paginated destination channels menu (8 channels per page)."""
+    text = (
+        f"<b>Destination Channels</b>\n"
+        f"Saved channels: <code>{total_count}</code>\n\n"
+        "Tap a channel to inspect or disconnect it."
+    )
+    rows = [
+        [btn(_truncate_label(ch.get("title") or str(ch["channel_id"])), f"ch:v:{ch['channel_id']}")]
+        for ch in channels
+    ]
+
+    prev_page = max(0, page - 1)
+    next_page = min(total_pages - 1, page + 1)
+    rows.append(
+        [
+            btn("◀", f"ch:p:{prev_page}"),
+            btn(f"{page + 1}/{total_pages}", "noop"),
+            btn("▶", f"ch:p:{next_page}"),
+        ]
+    )
+    rows.append(
+        [
+            btn("Add Channels", "ch:add", style=ButtonStyle.PRIMARY),
+            btn("Back", "m:home"),
+        ]
+    )
+    return text, InlineKeyboardMarkup(rows)
+
+
+def channel_detail_menu(channel: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build single destination channel detail screen."""
+    cid = channel["channel_id"]
+    title = esc(channel.get("title") or str(cid))
+    clones = channel.get("clones") or {}
+    text = (
+        f"<b>Destination Channel</b>\n\n"
+        f"Name: <b>{title}</b>\n"
+        f"ID: <code>{cid}</code>\n"
+        f"Backup clones: <code>{len(clones)}</code>"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [btn("Disconnect", f"ch:dc:{cid}", style=ButtonStyle.DANGER)],
+            [btn("Back", "m:ch:0")],
+        ]
+    )
+    return text, markup
+
+
+def channel_disconnect_confirm_menu(channel: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation menu for disconnecting a channel."""
+    cid = channel["channel_id"]
+    title = esc(channel.get("title") or str(cid))
+    text = (
+        f"<b>Disconnect Channel?</b>\n\n"
+        f"Sure? This will remove <b>{title}</b> (<code>{cid}</code>) from the bot "
+        "and revoke worker admin rights. The Telegram channel itself will not be deleted."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Confirm", f"ch:dcc:{cid}", style=ButtonStyle.SUCCESS),
+                btn("Cancel", f"ch:v:{cid}", style=ButtonStyle.DANGER),
+            ]
+        ]
+    )
+    return text, markup
+
+
+# ------------------------------------------------------------------
+# Accounts Menu
+# ------------------------------------------------------------------
+def accounts_menu(
+    accounts: list[dict[str, Any]],
+    pending_queue: int = 0,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build backup user accounts list menu."""
+    text = (
+        f"<b>Backup Accounts</b>\n"
+        f"Connected accounts: <code>{len(accounts)}</code>\n"
+        f"Pending clone creations: <code>{pending_queue}</code>\n\n"
+        "Backup accounts create mirror channels and clone forwarded batches."
+    )
+    rows = [
+        [btn(_truncate_label(acc.get("name") or str(acc["user_id"])), f"acc:v:{acc['user_id']}")]
+        for acc in accounts
+    ]
+    rows.append([btn("Add Backup Account", "acc:add", style=ButtonStyle.PRIMARY)])
+    rows.append([btn("Back", "m:home")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def account_detail_menu(account: dict[str, Any], clone_count: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Build single backup account detail view."""
+    uid = account["user_id"]
+    name = esc(account.get("name") or str(uid))
+    uname = account.get("username")
+    uname_line = f"\nUsername: @{uname}" if uname else ""
+    text = (
+        f"<b>Backup Account</b>\n\n"
+        f"Name: <b>{name}</b>\n"
+        f"User ID: <code>{uid}</code>"
+        f"{uname_line}\n"
+        f"Clone channels: <code>{clone_count}</code>"
+    )
+    markup = InlineKeyboardMarkup([[btn("Back", "m:acc")]])
+    return text, markup
+
+
+# ------------------------------------------------------------------
+# Settings Menu
+# ------------------------------------------------------------------
+def settings_keyboard(settings: dict[str, Any]) -> InlineKeyboardMarkup:
+    """Build the Settings inline keyboard (reused for in-place markup flips)."""
+    auto_pin = bool(settings.get("auto_pin", False))
+    pin_label = f"Auto-pin text: {'ON' if auto_pin else 'OFF'}"
+    return InlineKeyboardMarkup(
+        [
+            [btn("Caption", "st:cap"), btn("Admins", "adm_list:0")],
+            [toggle_btn(pin_label, auto_pin, "st:pin")],
+            [btn("Bots", "st:bots"), btn("Queue", "q_list:0")],
+            [
+                btn("Setup", "set_setup", style=ButtonStyle.PRIMARY),
+                btn("Config Workers", "set_cfgw", style=ButtonStyle.PRIMARY),
+            ],
+            [btn("Back", "m:home")],
+        ]
+    )
+
+
+def settings_menu(settings: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Settings menu screen."""
+    caption = settings.get("caption")
+    cap_preview = "Set" if caption else "Not set (keep original)"
+    text = (
+        "<b>Settings</b>\n\n"
+        f"Custom caption: {cap_preview}\n"
+        "Toggle auto-pinning of text messages or manage your worker bots."
+    )
+    return text, settings_keyboard(settings)
+
+
+def caption_menu(caption: str | None) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Caption management submenu."""
+    if caption:
+        text = f"<b>Custom Caption</b>\n\nCurrent caption:\n<pre>{esc(caption)}</pre>"
+    else:
+        text = "<b>Custom Caption</b>\n\nNo custom caption set. Original captions will be kept."
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Edit", "st:cap:ed", style=ButtonStyle.PRIMARY),
+                btn("Clear", "st:cap:cl", style=ButtonStyle.DANGER),
+            ],
+            [btn("Back", "m:set")],
+        ]
+    )
+    return text, markup
+
+
+def bots_menu(bots: list[dict[str, Any]]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Worker Bots list menu."""
+    text = (
+        f"<b>Worker Bots</b>\n"
+        f"Registered bots: <code>{len(bots)}</code>\n\n"
+        "Tap a bot to enable, disable, or delete it."
+    )
+    rows = [
+        [btn(_truncate_label(b.get("name") or f"Bot {b['bot_id']}"), f"bt:v:{b['bot_id']}")]
+        for b in bots
+    ]
+    rows.append([btn("Add Bot", "bt:add", style=ButtonStyle.PRIMARY)])
+    rows.append([btn("Back", "m:set")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def bot_detail_keyboard(bot: dict[str, Any]) -> InlineKeyboardMarkup:
+    """Build the single worker bot keyboard (reused for instant toggle flips)."""
+    bid = bot["bot_id"]
+    enabled = bool(bot.get("enabled", True))
+    status_label = "Enabled" if enabled else "Disabled"
+    return InlineKeyboardMarkup(
+        [
+            [toggle_btn(status_label, enabled, f"bt:tg:{bid}")],
+            [btn("Delete", f"bt:dl:{bid}", style=ButtonStyle.DANGER)],
+            [btn("Back", "st:bots")],
+        ]
+    )
+
+
+def bot_detail_menu(bot: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the single worker bot detail screen."""
+    bid = bot["bot_id"]
+    name = esc(bot.get("name") or str(bid))
+    uname = bot.get("username")
+    uname_line = f"\nUsername: @{uname}" if uname else ""
+    admin_count = len(bot.get("admin_in") or [])
+    text = (
+        f"<b>Worker Bot</b>\n\n"
+        f"Name: <b>{name}</b>\n"
+        f"Bot ID: <code>{bid}</code>"
+        f"{uname_line}\n"
+        f"Promoted in destinations: <code>{admin_count}</code>"
+    )
+    return text, bot_detail_keyboard(bot)
+
+
+def bot_delete_confirm_menu(bot: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation menu for deleting a worker bot."""
+    bid = bot["bot_id"]
+    name = esc(bot.get("name") or str(bid))
+    text = (
+        f"<b>Delete Worker Bot?</b>\n\n"
+        f"Sure? This removes <b>{name}</b> from the bot list and revokes its admin "
+        "rights in all saved destination channels."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Confirm", f"bt:dlc:{bid}", style=ButtonStyle.SUCCESS),
+                btn("Cancel", f"bt:v:{bid}", style=ButtonStyle.DANGER),
+            ]
+        ]
+    )
+    return text, markup
+
+
+# ------------------------------------------------------------------
+# Admin Management Menus
+# ------------------------------------------------------------------
+def admins_menu(
+    admins: list[dict[str, Any]],
+    page: int,
+    total_pages: int,
+    total_count: int,
+    owner_id: int,
+    can_manage: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the paginated Admins list screen (8 per page)."""
+    text = (
+        f"<b>Admins</b>\n"
+        f"Authorized admins: <code>{total_count}</code>\n\n"
+        "Tap an admin to view details."
+    )
+    rows = []
+    for adm in admins:
+        uid = int(adm["user_id"])
+        raw_name = (adm.get("name") or "").strip()
+        base_label = raw_name if (raw_name and raw_name != "Unknown") else str(uid)
+        is_owner = adm.get("role") == "owner" or uid == int(owner_id)
+        label = f"👑 {_truncate_label(base_label, 28)}" if is_owner else _truncate_label(base_label)
+        rows.append([btn(label, f"adm:{uid}")])
+
+    prev_page = max(0, page - 1)
+    next_page = min(total_pages - 1, page + 1)
+    rows.append(
+        [
+            btn("◀", f"adm_list:{prev_page}"),
+            btn(f"{page + 1}/{total_pages}", "noop"),
+            btn("▶", f"adm_list:{next_page}"),
+        ]
+    )
+
+    if can_manage:
+        rows.append(
+            [
+                btn("Add Admin", "adm_add", style=ButtonStyle.PRIMARY),
+                btn("Back", "m:set"),
+            ]
+        )
+    else:
+        rows.append([btn("Back", "m:set")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def admin_detail_menu(
+    admin: dict[str, Any],
+    owner_id: int,
+    viewer_id: int,
+    can_manage: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Admin detail screen with conditional Delete Admin button."""
+    uid = int(admin["user_id"])
+    raw_name = (admin.get("name") or "").strip() or "Unknown"
+    is_owner = admin.get("role") == "owner" or uid == int(owner_id)
+    role_label = "Owner" if is_owner else "Admin"
+    crown = "👑 " if is_owner else ""
+    text = (
+        f"<b>Admin Details</b>\n\n"
+        f"Name: {crown}<b>{esc(raw_name)}</b>\n"
+        f"User ID: <code>{uid}</code>\n"
+        f"Role: {role_label}"
+    )
+
+    buttons: list[list[Any]] = []
+    if can_manage and not is_owner and uid != int(viewer_id):
+        buttons.append([btn("Delete Admin", f"adm_del:{uid}", style=ButtonStyle.DANGER)])
+    buttons.append([btn("Back", "adm_list:0")])
+    return text, InlineKeyboardMarkup(buttons)
+
+
+def admin_delete_confirm_menu(admin: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation prompt for deleting an admin."""
+    uid = int(admin["user_id"])
+    name = esc((admin.get("name") or "").strip() or str(uid))
+    text = (
+        f"<b>Delete Admin?</b>\n\n"
+        f"Sure? Remove <b>{name}</b> (<code>{uid}</code>) from admins?"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"adm_del_yes:{uid}", style=ButtonStyle.DANGER),
+                btn("Cancel", f"adm:{uid}"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def admin_add_prompt_menu() -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Add Admin user ID prompt with DANGER Cancel button."""
+    text = "<b>Add Admin</b>\n\nSend the user id of the new admin"
+    markup = InlineKeyboardMarkup(
+        [[btn("Cancel", "adm_cancel", style=ButtonStyle.DANGER)]]
+    )
+    return text, markup
+
+
+# ------------------------------------------------------------------
+# Forward Wizard Menus
+# ------------------------------------------------------------------
+def forward_channels_keyboard(
+    channels: list[dict[str, Any]],
+    selected_ids: set[int],
+) -> InlineKeyboardMarkup:
+    """Build the destination multi-select keyboard for the Forward flow."""
+    rows = [
+        [
+            select_btn(
+                _truncate_label(ch.get("title") or str(ch["channel_id"])),
+                int(ch["channel_id"]) in selected_ids,
+                f"fw:ch:{ch['channel_id']}",
+            )
+        ]
+        for ch in channels
+    ]
+    all_selected = bool(channels) and all(int(ch["channel_id"]) in selected_ids for ch in channels)
+    rows.append(
+        [
+            select_btn(
+                "Deselect all" if all_selected else "Select all",
+                all_selected,
+                "fw:all",
+            )
+        ]
+    )
+    rows.append(
+        [
+            btn("Next", "fw:next", style=ButtonStyle.PRIMARY),
+            btn("Cancel", "fw:x", style=ButtonStyle.DANGER),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def forward_channels_menu(
+    source_title: str,
+    first_id: int,
+    last_id: int,
+    channels: list[dict[str, Any]],
+    selected_ids: set[int],
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build destination multi-select screen."""
+    count = abs(last_id - first_id) + 1
+    text = (
+        f"<b>Forward Setup (Destinations)</b>\n\n"
+        f"Source: <b>{esc(source_title)}</b>\n"
+        f"Range: <code>{min(first_id, last_id)}</code> - <code>{max(first_id, last_id)}</code> "
+        f"(<code>{count}</code> messages)\n\n"
+        "Select one or more destination channels:"
+    )
+    return text, forward_channels_keyboard(channels, selected_ids)
+
+
+def forward_mode_menu(
+    source_title: str,
+    dest_count: int,
+    is_restricted: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Ordered / Fast mode selection screen."""
+    note = (
+        "\n\nRestricted source detected: job will run sequentially via user session."
+        if is_restricted
+        else ""
+    )
+    text = (
+        f"<b>Forward Setup (Mode)</b>\n\n"
+        f"Source: <b>{esc(source_title)}</b>\n"
+        f"Destinations: <code>{dest_count}</code>\n\n"
+        "Choose forwarding mode:\n"
+        "• Ordered: strict clockwise worker rotation.\n"
+        "• Fast: independent parallel worker cooldowns."
+        f"{note}"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Ordered", "fw:m:o", style=ButtonStyle.PRIMARY),
+                btn("Fast", "fw:m:f", style=ButtonStyle.PRIMARY),
+            ],
+            [
+                btn("Back", "fw:back:ch"),
+                btn("Cancel", "fw:x", style=ButtonStyle.DANGER),
+            ],
+        ]
+    )
+    return text, markup
+
+
+def forward_start_menu(
+    source_title: str,
+    first_id: int,
+    last_id: int,
+    dest_titles: list[str],
+    mode: str,
+    caption: str | None,
+    is_restricted: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the final Start confirmation screen for a Forward job."""
+    low, high = min(first_id, last_id), max(first_id, last_id)
+    count = high - low + 1
+    dest_lines = ", ".join(esc(t) for t in dest_titles)
+    cap_label = "Custom caption" if caption else "Original caption"
+    mode_label = "Ordered" if mode == "ordered" else "Fast"
+    restricted_line = "\nRestricted mode: Yes (user session download/re-upload)" if is_restricted else ""
+    text = (
+        f"<b>Ready to Start</b>\n\n"
+        f"Source: <b>{esc(source_title)}</b>\n"
+        f"Messages: <code>{low}</code> - <code>{high}</code> (<code>{count}</code>)\n"
+        f"Destinations (<code>{len(dest_titles)}</code>): {dest_lines}\n"
+        f"Mode: <b>{mode_label}</b>\n"
+        f"Caption: {cap_label}"
+        f"{restricted_line}"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [btn("Start", "fw:go", style=ButtonStyle.PRIMARY)],
+            [
+                btn("Back", "fw:back:m"),
+                btn("Cancel", "fw:x", style=ButtonStyle.DANGER),
+            ],
+        ]
+    )
+    return text, markup
+
+
+# ------------------------------------------------------------------
+# Completion + Delete Menu
+# ------------------------------------------------------------------
+def completion_delete_keyboard(
+    job_id: str,
+    delete_selection: dict[str, bool],
+    has_failures: bool,
+) -> InlineKeyboardMarkup:
+    """Build the post-completion Delete / Retry inline keyboard."""
+    details_sel = bool(delete_selection.get("details", False))
+    msgs_sel = bool(delete_selection.get("messages", False))
+    src_sel = bool(delete_selection.get("source", False))
+    rows = [
+        [select_btn("Forward Details", details_sel, f"dl:d:{job_id}")],
+        [select_btn("Forwarded Messages", msgs_sel, f"dl:m:{job_id}")],
+        [select_btn("Source Messages", src_sel, f"dl:s:{job_id}")],
+        [
+            btn("Confirm", f"dl:cf:{job_id}", style=ButtonStyle.SUCCESS),
+            btn("Cancel", f"dl:no:{job_id}", style=ButtonStyle.DANGER),
+        ],
+    ]
+    if has_failures:
+        rows.append([btn("Retry failed", f"dl:rt:{job_id}", style=ButtonStyle.PRIMARY)])
+    return InlineKeyboardMarkup(rows)
+
+
+def completion_delete_menu(
+    job: dict[str, Any],
+    dest_titles: list[str],
+    total_sent: int,
+    total_failed: int,
+    elapsed_text: str,
+    has_failures: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the batch completion message + delete selection menu."""
+    source_title = esc(job.get("source_title") or str(job.get("source")))
+    dest_str = ", ".join(esc(t) for t in dest_titles) if dest_titles else str(len(job.get("destinations") or []))
+    status_line = (
+        f"Copied: <code>{total_sent}</code> | Failed: <code>{total_failed}</code>"
+        if total_failed > 0
+        else f"Count: <code>{total_sent}</code> messages"
+    )
+    text = (
+        f"<b>Forward Batch Complete</b>\n\n"
+        f"Source: <b>{source_title}</b>\n"
+        f"{status_line}\n"
+        f"Destinations (<code>{len(job.get('destinations') or [])}</code>): {dest_str}\n"
+        f"Time taken: <code>{esc(elapsed_text)}</code>\n\n"
+        "Select the things you want to delete"
+    )
+    sel = job.get("delete_selection") or {"details": False, "messages": False, "source": False}
+    return text, completion_delete_keyboard(job["job_id"], sel, has_failures)
+
+
+def delete_confirm_menu(
+    job_id: str,
+    msg_count: int,
+    channel_count: int,
+    delete_messages: bool,
+    delete_details: bool,
+    delete_source: bool = False,
+    source_count: int = 0,
+    source_title: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build final Yes/Cancel deletion confirmation prompt."""
+    lines = ["<b>Confirm Deletion</b>\n"]
+    if delete_messages:
+        lines.append(f"<code>{msg_count}</code> messages from <code>{channel_count}</code> channels will be deleted.")
+    if delete_source:
+        src_display = esc(source_title) if source_title else "source channel"
+        lines.append(f"<code>{source_count}</code> messages in <b>{src_display}</b> will be permanently deleted.")
+    if delete_details:
+        lines.append("Forward details (jobs, chunks, logs, job workers) will be deleted.")
+    if delete_messages and delete_source:
+        lines.append("\nWarning: This removes the originals AND every copy. Nothing will remain.")
+    elif delete_details and not delete_messages and not delete_source:
+        lines.append(
+            "\nWarning: Only forward details are selected. Copied messages in destinations and "
+            "clones will remain, and can no longer be deleted via this bot afterwards."
+        )
+    lines.append("\nDeletion cannot be undone.")
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"dl:yes:{job_id}", style=ButtonStyle.DANGER),
+                btn("Cancel", f"dl:no:{job_id}", style=ButtonStyle.DANGER),
+            ]
+        ]
+    )
+    return "\n".join(lines), markup
+
+
+# ------------------------------------------------------------------
+# Setup Flow Menus (Settings > Setup)
+# ------------------------------------------------------------------
+def setup_prompt_menu(text: str, *, include_resend: bool = False) -> tuple[str, InlineKeyboardMarkup]:
+    """Build a Setup prompt with DANGER Cancel button (and optional Resend code)."""
+    rows: list[list[Any]] = []
+    if include_resend:
+        rows.append([btn("Resend code", "setup_resend", style=ButtonStyle.PRIMARY)])
+    rows.append([btn("Cancel", "setup_cancel", style=ButtonStyle.DANGER)])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def setup_promote_menu() -> tuple[str, InlineKeyboardMarkup]:
+    """Build Step 6 Setup prompt asking whether to promote all enabled workers everywhere."""
+    text = (
+        "<b>Main Session Ready</b>\n\n"
+        "Do you want to set all the workers as admin in all your destination channels?"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", "setup_promote_yes", style=ButtonStyle.SUCCESS),
+                btn("No", "setup_promote_no", style=ButtonStyle.DANGER),
+            ],
+            [btn("Cancel", "setup_cancel", style=ButtonStyle.DANGER)],
+        ]
+    )
+    return text, markup
+
+
+# ------------------------------------------------------------------
+# Running Job Cancel & Forward Queue Menus
+# ------------------------------------------------------------------
+def forward_cancel_confirm_menu(job: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation when tapping Cancel on a running forward job."""
+    job_id = job["job_id"]
+    text = (
+        f"<b>Cancel Forward Job?</b>\n\n"
+        f"Sure? Job <code>{job_id}</code> will let workers finish their current chunk "
+        "and cancel all remaining pending chunks."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"fw_cancel_yes:{job_id}", style=ButtonStyle.DANGER),
+                btn("No", f"fw_cancel_no:{job_id}"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def _build_post_link(job: dict[str, Any], message_id: int) -> str:
+    """Construct a Telegram post URL for a job's source channel and message ID."""
+    uname = (job.get("source_username") or "").strip().lstrip("@")
+    if uname:
+        return f"https://t.me/{uname}/{int(message_id)}"
+    src_str = str(int(job["source"]))
+    if src_str.startswith("-100"):
+        return f"https://t.me/c/{src_str[4:]}/{int(message_id)}"
+    return f"https://t.me/c/{abs(int(job['source']))}/{int(message_id)}"
+
+
+def queue_menu(
+    jobs: list[dict[str, Any]],
+    page: int,
+    total_pages: int,
+    total_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the Settings > Queue paginated screen (8 jobs per page)."""
+    if total_count == 0:
+        text = "<b>Forward Queue</b>\n\nQueue is empty"
+        markup = InlineKeyboardMarkup([[btn("Back", "m:set", style=ButtonStyle.PRIMARY)]])
+        return text, markup
+
+    text = (
+        f"<b>Forward Queue</b>\n"
+        f"Active &amp; queued jobs: <code>{total_count}</code>\n\n"
+        "Tap a job for details."
+    )
+    rows: list[list[Any]] = []
+    start_num = page * 8 + 1
+    for offset, job in enumerate(jobs):
+        num = start_num + offset
+        suffix = " (Paused)" if job.get("status") == "paused" else ""
+        label = f"{num}. {job['first_id']} - {job['last_id']}{suffix}"
+        style = ButtonStyle.SUCCESS if job.get("status") == "running" else ButtonStyle.DEFAULT
+        rows.append([btn(label, f"q_job:{job['job_id']}", style=style)])
+
+    prev_page = max(0, page - 1)
+    next_page = min(total_pages - 1, page + 1)
+    rows.append(
+        [
+            btn("◀", f"q_list:{prev_page}"),
+            btn(f"{page + 1}/{total_pages}", "noop"),
+            btn("▶", f"q_list:{next_page}"),
+        ]
+    )
+    rows.append(
+        [
+            btn("Clear Queue", "q_clear", style=ButtonStyle.DANGER),
+            btn("Back", "m:set", style=ButtonStyle.PRIMARY),
+        ]
+    )
+    return text, InlineKeyboardMarkup(rows)
+
+
+def queue_job_detail_menu(
+    job: dict[str, Any],
+    dest_titles: list[str],
+    done_chunks: int,
+    creator_label: str,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build detailed view for a running, queued, or paused job."""
+    first_link = _build_post_link(job, int(job["first_id"]))
+    last_link = _build_post_link(job, int(job["last_id"]))
+    dest_str = ", ".join(esc(t) for t in dest_titles) if dest_titles else str(len(job.get("destinations") or []))
+    status_val = str(job.get("status") or "queued")
+    status_label = status_val.title()
+    mode_label = str(job.get("mode") or "fast").title()
+    total_chunks = int(job.get("total_chunks") or 0)
+    text = (
+        f"<b>Job Details</b>\n\n"
+        f"From {first_link} to {last_link} in {dest_str}\n\n"
+        f"Status: <b>{esc(status_label)}</b>\n"
+        f"Mode: <b>{esc(mode_label)}</b>\n"
+        f"Progress: <code>{done_chunks}/{total_chunks}</code> chunks\n"
+        f"Created by: <b>{esc(creator_label)}</b>"
+    )
+    action_btn = (
+        btn("Resume", f"q_resume:{job['job_id']}", style=ButtonStyle.SUCCESS)
+        if status_val == "paused"
+        else btn("Pause", f"q_pause:{job['job_id']}", style=ButtonStyle.PRIMARY)
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [action_btn, btn("Delete", f"q_del:{job['job_id']}", style=ButtonStyle.DANGER)],
+            [btn("Back", "q_list:0", style=ButtonStyle.PRIMARY)],
+        ]
+    )
+    return text, markup
+
+
+def queue_clear_confirm_menu(queued_count: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation for Clear Queue (removes only waiting jobs)."""
+    text = (
+        f"<b>Clear Queue?</b>\n\n"
+        f"Sure? This will remove <code>{queued_count}</code> queued waiting job(s). "
+        "Any running job will NOT be stopped."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", "q_clear_yes", style=ButtonStyle.DANGER),
+                btn("Cancel", "q_list:0"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def queue_job_delete_confirm_menu(job: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation before deleting/cancelling a job from Queue."""
+    job_id = str(job["job_id"])
+    status = str(job.get("status") or "queued")
+    text = (
+        f"<b>Delete Job?</b>\n\n"
+        f"Sure? Job <code>{job['first_id']} - {job['last_id']}</code> "
+        f"(status: <b>{esc(status.title())}</b>)."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"q_del_yes:{job_id}", style=ButtonStyle.DANGER),
+                btn("No", f"q_job:{job_id}"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def config_workers_need_setup_menu() -> tuple[str, InlineKeyboardMarkup]:
+    """Build missing-setup prompt for Config Workers."""
+    text = "Run Setup first"
+    markup = InlineKeyboardMarkup([[btn("Home", "cfgw_home")]])
+    return text, markup
+
+
+def config_workers_prompt_menu(collected_count: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """Build prompt asking owner for channel IDs or forwarded channel messages."""
+    text = "Send the channel id in which you want the workers to be admin"
+    if collected_count > 0:
+        text += (
+            f"\n\nCollected so far: <code>{collected_count}</code>\n"
+            "Send more channel IDs/forwards, or /stop when finished."
+        )
+    else:
+        text += (
+            "\n\nYou can send <code>-100xxxxxxxxxx</code> IDs or forward messages from channels.\n"
+            "Send /stop when finished."
+        )
+    markup = InlineKeyboardMarkup([[btn("Cancel", "cfgw_cancel", style=ButtonStyle.DANGER)]])
+    return text, markup
+
+
+def config_workers_confirm_menu(
+    channels: list[dict[str, Any]],
+    worker_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build confirmation screen listing collected channels and worker count."""
+    lines = ["<b>Confirm Config Workers</b>\n"]
+    for idx, ch in enumerate(channels, start=1):
+        title = esc(str(ch.get("title") or ch["channel_id"]))
+        lines.append(f"{idx}. <b>{title}</b> (<code>{ch['channel_id']}</code>)")
+    lines.append(
+        f"\nPromote <code>{worker_count}</code> enabled worker(s) as admin in "
+        f"<code>{len(channels)}</code> channel(s)?"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", "cfgw_yes", style=ButtonStyle.SUCCESS),
+                btn("No", "cfgw_no", style=ButtonStyle.DANGER),
+            ],
+            [btn("Home", "cfgw_home")],
+        ]
+    )
+    return "\n".join(lines), markup

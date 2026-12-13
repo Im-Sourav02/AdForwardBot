@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.py[cod]
+*.session*
+tmp_downloads/
+downloads/
+.pytest_cache/
+.venv/
+venv/
+unknown_errors.txt
+tests/

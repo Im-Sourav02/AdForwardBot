@@ -1,0 +1,137 @@
+"""Environment-driven configuration for the Advanced Forward & Backup Bot."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from cryptography.fernet import Fernet
+from dotenv import load_dotenv
+
+
+def _require_env(name: str) -> str:
+    """Return a non-empty environment variable or raise a clear ValueError."""
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise ValueError(f"Missing required environment variable: {name}")
+    return value
+
+
+def _int_env(name: str, default: int | None = None) -> int:
+    """Parse an integer environment variable."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        if default is None:
+            raise ValueError(f"Missing required environment variable: {name}")
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from exc
+
+
+def _float_env(name: str, default: float) -> float:
+    """Parse a float environment variable with a default."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise ValueError(f"Environment variable {name} must be a number, got {raw!r}") from exc
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    """Parse a boolean environment variable with a default."""
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Environment variable {name} must be a boolean, got {raw!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class Config:
+    """Immutable application configuration loaded from `.env` / environment."""
+
+    bot_token: str
+    api_id: int
+    api_hash: str
+    mongo_uri: str
+    encryption_key: str
+    owner_id: int
+    log_channel_id: int
+
+    mongo_db_name: str = "advanced_forward_bot"
+    user_session_string: str = ""
+    chunk_size: int = 10
+    worker_cooldown_seconds: int = 60
+    worker_lease_seconds: int = 30
+    channel_create_delay_seconds: float = 15.0
+    channel_create_max_attempts: int = 5
+    restricted_delay_seconds: float = 2.0
+    delete_batch_size: int = 100
+    delete_batch_delay_seconds: float = 1.5
+    callback_rate_limit_seconds: float = 0.4
+    log_flush_interval_seconds: float = 3.0
+    dest_rate_limit_seconds: float = 3.0
+    progress_edit_interval_seconds: float = 10.0
+    log_show_source_id: bool = False
+    max_chunk_attempts: int = 3
+    admins_can_manage_admins: bool = False
+    admin_add_timeout_seconds: float = 60.0
+    setup_timeout_seconds: float = 300.0
+    config_workers_timeout_seconds: float = 300.0
+    tmp_download_dir: Path = Path("tmp_downloads")
+
+    @classmethod
+    def from_env(cls, env_path: str | Path | None = None) -> Config:
+        """Load and validate configuration from environment variables."""
+        if env_path is not None:
+            load_dotenv(dotenv_path=env_path)
+        else:
+            load_dotenv()
+
+        encryption_key = _require_env("ENCRYPTION_KEY")
+        try:
+            Fernet(encryption_key.encode("utf-8"))
+        except Exception as exc:
+            raise ValueError(
+                "ENCRYPTION_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key."
+            ) from exc
+
+        return cls(
+            bot_token=_require_env("BOT_TOKEN"),
+            api_id=_int_env("API_ID"),
+            api_hash=_require_env("API_HASH"),
+            mongo_uri=_require_env("MONGO_URI"),
+            encryption_key=encryption_key,
+            owner_id=_int_env("OWNER_ID"),
+            log_channel_id=_int_env("LOG_CHANNEL_ID"),
+            mongo_db_name=os.getenv("MONGO_DB_NAME", "advanced_forward_bot").strip()
+            or "advanced_forward_bot",
+            user_session_string=os.getenv("USER_SESSION_STRING", "").strip(),
+            chunk_size=max(1, _int_env("CHUNK_SIZE", 10)),
+            worker_cooldown_seconds=max(1, _int_env("WORKER_COOLDOWN_SECONDS", 60)),
+            worker_lease_seconds=max(5, _int_env("WORKER_LEASE_SECONDS", 30)),
+            channel_create_delay_seconds=max(1.0, _float_env("CHANNEL_CREATE_DELAY_SECONDS", 15.0)),
+            channel_create_max_attempts=max(1, _int_env("CHANNEL_CREATE_MAX_ATTEMPTS", 5)),
+            restricted_delay_seconds=max(0.5, _float_env("RESTRICTED_DELAY_SECONDS", 2.0)),
+            delete_batch_size=max(1, min(100, _int_env("DELETE_BATCH_SIZE", 100))),
+            delete_batch_delay_seconds=max(0.5, _float_env("DELETE_BATCH_DELAY_SECONDS", 1.5)),
+            callback_rate_limit_seconds=max(0.0, _float_env("CALLBACK_RATE_LIMIT_SECONDS", 0.4)),
+            log_flush_interval_seconds=max(3.0, _float_env("LOG_FLUSH_INTERVAL_SECONDS", 3.0)),
+            dest_rate_limit_seconds=max(0.0, _float_env("DEST_RATE_LIMIT_SECONDS", 3.0)),
+            progress_edit_interval_seconds=max(1.0, _float_env("PROGRESS_EDIT_INTERVAL_SECONDS", 10.0)),
+            log_show_source_id=_bool_env("LOG_SHOW_SOURCE_ID", False),
+            max_chunk_attempts=max(1, _int_env("MAX_CHUNK_ATTEMPTS", 3)),
+            admins_can_manage_admins=_bool_env("ADMINS_CAN_MANAGE_ADMINS", False),
+            admin_add_timeout_seconds=max(5.0, _float_env("ADMIN_ADD_TIMEOUT_SECONDS", 60.0)),
+            setup_timeout_seconds=max(5.0, _float_env("SETUP_TIMEOUT_SECONDS", 300.0)),
+            config_workers_timeout_seconds=max(5.0, _float_env("CONFIG_WORKERS_TIMEOUT_SECONDS", 300.0)),
+            tmp_download_dir=Path(os.getenv("TMP_DOWNLOAD_DIR", "tmp_downloads").strip() or "tmp_downloads"),
+        )
