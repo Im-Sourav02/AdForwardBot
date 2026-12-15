@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pyrogram import Client, filters
-from pyrogram.types import CallbackQuery, Message
+from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from bot.app import AppContext
 from bot.handlers.common import require_admin_callback, require_admin_message
+from bot.handlers.config_workers import _resolve_main_session
+from bot.services.forwarder import estimate_job_eta_seconds, format_duration
 from bot.state import UserFlowState
+from bot.ui.buttons import btn
 from bot.ui.menus import (
     cancel_flow_menu,
     completion_delete_keyboard,
@@ -15,12 +18,33 @@ from bot.ui.menus import (
     forward_channels_keyboard,
     forward_channels_menu,
     forward_mode_menu,
+    forward_restricted_switch_menu,
+    forward_sender_menu,
     forward_start_menu,
     start_menu,
 )
 from bot.ui.sender import answer_ui, edit_markup_ui, edit_ui, reply_ui
 from bot.utils.fonts import esc
 from bot.utils.links import parse_message_link
+
+
+async def _compute_preview_eta_text(
+    ctx: AppContext,
+    *,
+    first_id: int,
+    last_id: int,
+    dest_count: int,
+    sender: str,
+) -> str:
+    workers = await ctx.db.list_bots(enabled_only=True) if sender == "bots" else []
+    secs = estimate_job_eta_seconds(
+        msg_count=abs(int(last_id) - int(first_id)) + 1,
+        dest_count=max(1, dest_count),
+        sender=sender,
+        config=ctx.config,
+        worker_count=max(1, len(workers)),
+    )
+    return format_duration(secs)
 
 
 async def handle_forward_link_input(
@@ -36,11 +60,14 @@ async def handle_forward_link_input(
         await reply_ui(message, esc(str(exc)))
         return
 
+    sender = str(state.data.get("sender") or "bots")
+
     if state.flow == "FORWARD_FIRST_LINK":
         await ctx.state.set(
             uid,
             "FORWARD_LAST_LINK",
             data={
+                "sender": sender,
                 "first_ref": parsed.chat_ref,
                 "first_id": parsed.message_id,
             },
@@ -87,15 +114,39 @@ async def handle_forward_link_input(
 
         is_res = is_restricted or is_restricted_2
         user_reader = use_user_reader or use_user_reader_2
+        low_id, high_id = min(first_id, last_id), max(first_id, last_id)
+
+        if sender == "bots" and is_res:
+            await ctx.state.set(
+                uid,
+                "FORWARD_RESTRICTED_SWITCH",
+                data={
+                    "sender": "bots",
+                    "source": src_id_1,
+                    "source_title": src_title,
+                    "source_username": src_uname_1,
+                    "first_id": low_id,
+                    "last_id": high_id,
+                    "is_restricted": True,
+                    "use_user_reader": True,
+                    "selected_ids": set(),
+                    "mode": None,
+                },
+            )
+            text, markup = forward_restricted_switch_menu(src_title)
+            await reply_ui(message, text, reply_markup=markup)
+            return
+
         await ctx.state.set(
             uid,
             "FORWARD_SELECT_CHANNELS",
             data={
+                "sender": sender,
                 "source": src_id_1,
                 "source_title": src_title,
                 "source_username": src_uname_1,
-                "first_id": min(first_id, last_id),
-                "last_id": max(first_id, last_id),
+                "first_id": low_id,
+                "last_id": high_id,
                 "is_restricted": is_res,
                 "use_user_reader": user_reader,
                 "selected_ids": set(),
@@ -104,8 +155,8 @@ async def handle_forward_link_input(
         )
         text, markup = forward_channels_menu(
             source_title=src_title,
-            first_id=first_id,
-            last_id=last_id,
+            first_id=low_id,
+            last_id=high_id,
             channels=channels,
             selected_ids=set(),
         )
@@ -124,12 +175,8 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
         if not channels:
             await reply_ui(message, "Add at least one destination channel first.")
             return
-        await ctx.state.set(uid, "FORWARD_FIRST_LINK")
-        text, markup = cancel_flow_menu(
-            "<b>Forward Setup</b>\n\n"
-            "Send the <b>FIRST</b> message link from the source channel "
-            "(e.g. https://t.me/channel/1 or https://t.me/c/123456789/1)."
-        )
+        await ctx.state.set(uid, "FORWARD_SELECT_SENDER")
+        text, markup = forward_sender_menu()
         await reply_ui(message, text, reply_markup=markup)
 
     @app.on_callback_query(filters.regex(r"^m:fwd$"))
@@ -141,7 +188,33 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
         if not channels:
             await answer_ui(query, "Add at least one destination channel first.", show_alert=True)
             return
-        await ctx.state.set(uid, "FORWARD_FIRST_LINK")
+        await ctx.state.set(uid, "FORWARD_SELECT_SENDER")
+        text, markup = forward_sender_menu()
+        await edit_ui(query, text, reply_markup=markup)
+        await answer_ui(query)
+
+    @app.on_callback_query(filters.regex(r"^fw_sender:(bots|userbot)$"))
+    async def cb_forward_pick_sender(_client: Client, query: CallbackQuery) -> None:
+        uid = await require_admin_callback(ctx, query)
+        if uid is None:
+            return
+        sender = query.matches[0].group(1)
+        channels = await ctx.db.list_channels()
+        if not channels:
+            await answer_ui(query, "Add at least one destination channel first.", show_alert=True)
+            return
+        if sender == "userbot":
+            main_session = await _resolve_main_session(ctx)
+            if main_session is None:
+                await answer_ui(query, "Run Setup first", show_alert=True)
+                await edit_ui(
+                    query,
+                    "Run Setup first",
+                    reply_markup=InlineKeyboardMarkup([[btn("Back", "m:fwd")], [btn("Home", "m:home")]]),
+                )
+                return
+
+        await ctx.state.set(uid, "FORWARD_FIRST_LINK", data={"sender": sender})
         text, markup = cancel_flow_menu(
             "<b>Forward Setup</b>\n\n"
             "Send the <b>FIRST</b> message link from the source channel "
@@ -149,6 +222,39 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
         )
         await edit_ui(query, text, reply_markup=markup)
         await answer_ui(query)
+
+    @app.on_callback_query(filters.regex(r"^fw_switch_userbot$"))
+    async def cb_forward_switch_userbot(_client: Client, query: CallbackQuery) -> None:
+        uid = await require_admin_callback(ctx, query)
+        if uid is None:
+            return
+        state = await ctx.state.get(uid)
+        if state is None or "source" not in state.data:
+            await answer_ui(query, "Forward setup expired.", show_alert=True)
+            return
+        main_session = await _resolve_main_session(ctx)
+        if main_session is None:
+            await answer_ui(query, "Run Setup first", show_alert=True)
+            await edit_ui(
+                query,
+                "Run Setup first",
+                reply_markup=InlineKeyboardMarkup([[btn("Cancel", "fw:x", style=ButtonStyle.DANGER)]]),
+            )
+            return
+
+        state.data["sender"] = "userbot"
+        state.flow = "FORWARD_SELECT_CHANNELS"
+        state.data["selected_ids"] = set()
+        channels = await ctx.db.list_channels()
+        text, markup = forward_channels_menu(
+            source_title=state.data["source_title"],
+            first_id=state.data["first_id"],
+            last_id=state.data["last_id"],
+            channels=channels,
+            selected_ids=set(),
+        )
+        await edit_ui(query, text, reply_markup=markup)
+        await answer_ui(query, "Switched to Userbot.")
 
     @app.on_callback_query(filters.regex(r"^fw:ch:(-?\d+)$"))
     async def cb_forward_toggle_dest(_client: Client, query: CallbackQuery) -> None:
@@ -210,6 +316,36 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             await answer_ui(query, "Select at least one destination.", show_alert=True)
             return
 
+        sender = str(state.data.get("sender") or "bots")
+        if sender == "userbot":
+            state.data["mode"] = "userbot"
+            state.flow = "FORWARD_CONFIRM"
+            selected_ids = sorted(selected)
+            dest_docs = await ctx.db.get_channels_by_ids(selected_ids)
+            dest_titles = [d.get("title") or str(d["channel_id"]) for d in dest_docs]
+            settings = await ctx.db.get_settings()
+            eta_text = await _compute_preview_eta_text(
+                ctx,
+                first_id=state.data["first_id"],
+                last_id=state.data["last_id"],
+                dest_count=len(selected_ids),
+                sender="userbot",
+            )
+            text, markup = forward_start_menu(
+                source_title=state.data["source_title"],
+                first_id=state.data["first_id"],
+                last_id=state.data["last_id"],
+                dest_titles=dest_titles,
+                mode="userbot",
+                caption=settings.get("caption"),
+                is_restricted=bool(state.data.get("is_restricted")),
+                sender="userbot",
+                eta_text=eta_text,
+            )
+            await edit_ui(query, text, reply_markup=markup)
+            await answer_ui(query)
+            return
+
         state.flow = "FORWARD_SELECT_MODE"
         text, markup = forward_mode_menu(
             source_title=state.data["source_title"],
@@ -258,6 +394,14 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
         dest_docs = await ctx.db.get_channels_by_ids(selected_ids)
         dest_titles = [d.get("title") or str(d["channel_id"]) for d in dest_docs]
         settings = await ctx.db.get_settings()
+        sender = str(state.data.get("sender") or "bots")
+        eta_text = await _compute_preview_eta_text(
+            ctx,
+            first_id=state.data["first_id"],
+            last_id=state.data["last_id"],
+            dest_count=len(selected_ids),
+            sender=sender,
+        )
 
         text, markup = forward_start_menu(
             source_title=state.data["source_title"],
@@ -267,6 +411,8 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             mode=mode,
             caption=settings.get("caption"),
             is_restricted=bool(state.data.get("is_restricted")),
+            sender=sender,
+            eta_text=eta_text,
         )
         await edit_ui(query, text, reply_markup=markup)
         await answer_ui(query)
@@ -301,10 +447,15 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             return
 
         data = dict(state.data)
+        sender = str(data.get("sender") or "bots")
         is_restricted = bool(data.get("is_restricted"))
         use_user_reader = bool(data.get("use_user_reader"))
 
-        if is_restricted or use_user_reader:
+        if sender == "userbot":
+            if await _resolve_main_session(ctx) is None:
+                await answer_ui(query, "Run Setup first", show_alert=True)
+                return
+        elif is_restricted or use_user_reader:
             if ctx.user_sessions.get_primary_session() is None:
                 await answer_ui(
                     query,
@@ -336,10 +487,11 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             first_id=int(data["first_id"]),
             last_id=int(data["last_id"]),
             destinations=selected_ids,
-            mode=str(data.get("mode") or "fast"),
+            mode=str(data.get("mode") or ("userbot" if sender == "userbot" else "fast")),
             is_restricted=is_restricted,
             use_user_reader=use_user_reader,
             completion_chat_id=int(query.message.chat.id),
+            sender=sender,
         )
 
         if started_now:

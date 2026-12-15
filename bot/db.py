@@ -115,6 +115,8 @@ class Database:
         self.job_workers = db["job_workers"]
         self.logs = db["logs"]
         self.channel_queue = db["channel_queue"]
+        self.account_tasks = db["account_tasks"]
+        self.mirror_queue = db["mirror_queue"]
 
     async def _retry(self, op_name: str, coro_factory: Callable[[], Awaitable[T]]) -> T:
         """Execute a Mongo operation through the central transient-error retry wrapper."""
@@ -173,6 +175,14 @@ class Database:
         )
         await self.logs.create_index([("job_id", ASCENDING), ("ts", ASCENDING)])
         await self.channel_queue.create_index([("status", ASCENDING), ("created_at", ASCENDING)])
+        await self.account_tasks.create_index(
+            [("account_id", ASCENDING), ("type", ASCENDING)],
+            unique=True,
+        )
+        await self.mirror_queue.create_index(
+            [("account_id", ASCENDING), ("status", ASCENDING), ("created_at", ASCENDING)]
+        )
+        await self.mirror_queue.create_index([("job_id", ASCENDING), ("status", ASCENDING)])
 
     async def bootstrap(self, owner_id: int, owner_name: str = "Owner") -> None:
         """Initialize required indexes, owner admin entry, and default settings."""
@@ -254,6 +264,13 @@ class Database:
         await self.admins.update_one(
             {"user_id": int(user_id)},
             {"$set": {"name": name}},
+        )
+
+    async def list_admins(self) -> list[dict[str, Any]]:
+        """Return all registered admin documents."""
+        return await self._retry(
+            "list_admins",
+            lambda: self.admins.find({}).sort("user_id", ASCENDING).to_list(length=None),
         )
 
     # ------------------------------------------------------------------
@@ -389,7 +406,26 @@ class Database:
         """Store backup clone channel mapping under channels.clones.<account_id>."""
         await self.channels.update_one(
             {"channel_id": int(dest_channel_id)},
-            {"$set": {f"clones.{int(account_id)}": int(clone_channel_id)}},
+            {
+                "$set": {f"clones.{int(account_id)}": int(clone_channel_id)},
+                "$unset": {f"mirror_blocked.{int(account_id)}": ""},
+            },
+        )
+
+    async def set_channel_mirror_blocked(
+        self,
+        dest_channel_id: int,
+        account_id: int,
+        reason: str | None,
+    ) -> None:
+        """Mark or clear channels.mirror_blocked.<account_id>."""
+        if reason:
+            op: dict[str, Any] = {"$set": {f"mirror_blocked.{int(account_id)}": reason}}
+        else:
+            op = {"$unset": {f"mirror_blocked.{int(account_id)}": ""}}
+        await self._retry(
+            "set_channel_mirror_blocked",
+            lambda: self.channels.update_one({"channel_id": int(dest_channel_id)}, op),
         )
 
     async def delete_channel(self, channel_id: int) -> None:
@@ -545,7 +581,92 @@ class Database:
 
     async def get_account(self, user_id: int) -> dict[str, Any] | None:
         """Fetch a user account by user_id."""
-        return await self.accounts.find_one({"user_id": int(user_id)})
+        return await self._retry("get_account", lambda: self.accounts.find_one({"user_id": int(user_id)}))
+
+    async def set_account_paused(self, user_id: int, paused: bool) -> dict[str, Any] | None:
+        """Set or clear paused state on a backup account."""
+        return await self._retry(
+            "set_account_paused",
+            lambda: self.accounts.find_one_and_update(
+                {"user_id": int(user_id)},
+                {"$set": {"paused": bool(paused), "updated_at": utcnow()}},
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+
+    async def set_account_last_activity(self, user_id: int) -> None:
+        """Update last_activity_at timestamp on a backup account."""
+        await self._retry(
+            "set_account_last_activity",
+            lambda: self.accounts.update_one(
+                {"user_id": int(user_id)},
+                {"$set": {"last_activity_at": utcnow()}},
+            ),
+        )
+
+    async def delete_account_and_mappings(self, account_id: int) -> None:
+        """Delete backup account session, task records, and channel clone mappings (not TG channels)."""
+        aid = int(account_id)
+        await self._retry("delete_account_tasks", lambda: self.account_tasks.delete_many({"account_id": aid}))
+        await self._retry("delete_account_cq", lambda: self.channel_queue.delete_many({"account_id": aid}))
+        await self._retry("delete_account_mq", lambda: self.mirror_queue.delete_many({"account_id": aid}))
+        await self._retry(
+            "unset_channel_clones",
+            lambda: self.channels.update_many(
+                {},
+                {"$unset": {f"clones.{aid}": "", f"mirror_blocked.{aid}": ""}},
+            ),
+        )
+        await self._retry("delete_account", lambda: self.accounts.delete_one({"user_id": aid}))
+
+    async def upsert_account_task(
+        self,
+        account_id: int,
+        task_type: str,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        """Insert or update an account_tasks document keyed by (account_id, type)."""
+        aid = int(account_id)
+        now = utcnow()
+        set_fields = {k: v for k, v in fields.items()}
+        set_fields["updated_at"] = now
+        defaults: dict[str, Any] = {
+            "account_id": aid,
+            "type": task_type,
+            "state": "idle",
+            "done": 0,
+            "total": 0,
+            "current_channel": "",
+            "now_text": "Idle: all caught up",
+            "error_id": None,
+            "error_text": None,
+            "resumable": True,
+        }
+        on_insert = {k: v for k, v in defaults.items() if k not in set_fields}
+        return await self._retry(
+            "upsert_account_task",
+            lambda: self.account_tasks.find_one_and_update(
+                {"account_id": aid, "type": task_type},
+                {"$set": set_fields, **({"$setOnInsert": on_insert} if on_insert else {})},
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+
+    async def get_account_task(self, account_id: int, task_type: str) -> dict[str, Any] | None:
+        """Fetch an account_tasks row for (account_id, task_type)."""
+        return await self._retry(
+            "get_account_task",
+            lambda: self.account_tasks.find_one({"account_id": int(account_id), "type": task_type}),
+        )
+
+    async def list_account_tasks(self, account_id: int | None = None) -> list[dict[str, Any]]:
+        """List account_tasks rows, optionally filtered by account_id."""
+        query: dict[str, Any] = {"account_id": int(account_id)} if account_id is not None else {}
+        return await self._retry(
+            "list_account_tasks",
+            lambda: self.account_tasks.find(query).to_list(length=None),
+        )
 
     # ------------------------------------------------------------------
     # Running-Job Safety Guards
@@ -604,6 +725,8 @@ class Database:
         use_user_reader: bool = False,
         status: str = "running",
         source_username: str | None = None,
+        sender: str = "bots",
+        eta_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Create a job document and insert all message chunks into MongoDB."""
         low, high = min(first_id, last_id), max(first_id, last_id)
@@ -649,6 +772,8 @@ class Database:
             "last_id": high,
             "destinations": [int(d) for d in destinations],
             "mode": mode,
+            "sender": sender,
+            "eta_seconds": eta_seconds,
             "caption": caption,
             "auto_pin": bool(auto_pin),
             "is_restricted": bool(is_restricted),
@@ -831,6 +956,13 @@ class Database:
             lambda: self.jobs.find({"status": "running"}).sort("started_at", ASCENDING).to_list(length=None),
         )
 
+    async def set_job_auto_pin(self, job_id: str, auto_pin: bool) -> None:
+        """Update auto_pin setting on a job at actual execution start."""
+        await self._retry(
+            "set_job_auto_pin",
+            lambda: self.jobs.update_one({"job_id": job_id}, {"$set": {"auto_pin": bool(auto_pin)}}),
+        )
+
     async def set_job_restricted(self, job_id: str, is_restricted: bool = True) -> None:
         """Flag a job as restricted-source so it uses user-session download/re-upload."""
         await self._retry(
@@ -926,8 +1058,11 @@ class Database:
         error: str | None = None,
         failed_msg_ids: list[int] | None = None,
         mark_failed: bool = False,
+        pin_ok: int = 0,
+        pin_failed: int = 0,
+        pin_error: str | None = None,
     ) -> None:
-        """Mark a chunk as done (or failed) and store sent message IDs."""
+        """Mark a chunk as done (or failed) and store sent message IDs and pin stats."""
         status = "failed" if mark_failed else "done"
         await self._retry(
             "complete_chunk",
@@ -940,6 +1075,9 @@ class Database:
                         "sent": sent,
                         "error": error,
                         "failed_msg_ids": list(failed_msg_ids or []),
+                        "pin_ok": int(pin_ok),
+                        "pin_failed": int(pin_failed),
+                        "pin_error": pin_error,
                         "updated_at": utcnow(),
                     }
                 },
@@ -1232,18 +1370,29 @@ class Database:
         )
         return int(res.modified_count)
 
-    async def claim_next_channel_queue_item(self) -> dict[str, Any] | None:
-        """Claim the next ready pending item from channel_queue."""
+    async def claim_next_channel_queue_item(self, account_id: int | None = None) -> dict[str, Any] | None:
+        """Claim the next ready pending item from channel_queue (skipping paused accounts)."""
+        query: dict[str, Any] = {
+            "status": "pending",
+            "$or": [
+                {"next_retry_at": None},
+                {"next_retry_at": {"$lte": utcnow()}},
+            ],
+        }
+        if account_id is not None:
+            query["account_id"] = int(account_id)
+        else:
+            paused_accs = await self._retry(
+                "find_paused_accounts_cq",
+                lambda: self.accounts.find({"paused": True}, {"user_id": 1}).to_list(length=None),
+            )
+            paused_ids = [int(a["user_id"]) for a in paused_accs]
+            if paused_ids:
+                query["account_id"] = {"$nin": paused_ids}
         return await self._retry(
             "claim_next_channel_queue_item",
             lambda: self.channel_queue.find_one_and_update(
-                {
-                    "status": "pending",
-                    "$or": [
-                        {"next_retry_at": None},
-                        {"next_retry_at": {"$lte": utcnow()}},
-                    ],
-                },
+                query,
                 {
                     "$set": {"status": "creating", "updated_at": utcnow()},
                     "$inc": {"attempts": 1},
@@ -1252,6 +1401,326 @@ class Database:
                 return_document=ReturnDocument.AFTER,
             ),
         )
+
+    async def release_channel_queue_item_to_pending(self, item_id: Any, error: str | None = None) -> None:
+        """Return an interrupted channel_queue item to pending for Resume from checkpoint."""
+        await self._retry(
+            "release_channel_queue_item_to_pending",
+            lambda: self.channel_queue.update_one(
+                {"_id": item_id},
+                {
+                    "$set": {"status": "pending", "next_retry_at": None, "error": error, "updated_at": utcnow()},
+                    "$inc": {"attempts": -1},
+                },
+            ),
+        )
+
+    async def count_account_channel_queue(self, account_id: int) -> tuple[int, int]:
+        """Return (done_count, total_count) for account_id's channel creations."""
+        aid = int(account_id)
+        total = await self._retry(
+            "count_acc_cq_total",
+            lambda: self.channel_queue.count_documents({"account_id": aid}),
+        )
+        done = await self._retry(
+            "count_acc_cq_done",
+            lambda: self.channel_queue.count_documents({"account_id": aid, "status": "done"}),
+        )
+        return int(done), int(total)
+
+    async def prepare_account_channel_queue_for_resume(self, account_id: int) -> int:
+        """Clear backoff timestamps and creating status for account_id on Resume."""
+        res = await self._retry(
+            "prepare_account_cq_resume",
+            lambda: self.channel_queue.update_many(
+                {"account_id": int(account_id), "status": {"$in": ["pending", "creating"]}},
+                {"$set": {"status": "pending", "next_retry_at": None, "updated_at": utcnow()}},
+            ),
+        )
+        return int(res.modified_count)
+
+    # ------------------------------------------------------------------
+    # Mirror Queue (Workers copy dest -> clone)
+    # ------------------------------------------------------------------
+    async def enqueue_mirror_items(self, items: list[dict[str, Any]]) -> int:
+        """Insert pending worker-mirror items in bulk preserving order."""
+        if not items:
+            return 0
+        now = utcnow()
+        docs = []
+        for seq, it in enumerate(items):
+            docs.append(
+                {
+                    "job_id": it["job_id"],
+                    "chunk_id": it["chunk_id"],
+                    "chunk_index": int(it.get("chunk_index", 0)),
+                    "seq": seq,
+                    "account_id": int(it["account_id"]),
+                    "account_name": str(it.get("account_name") or it["account_id"]),
+                    "dest_id": int(it["dest_id"]),
+                    "dest_title": str(it.get("dest_title") or it["dest_id"]),
+                    "clone_id": int(it["clone_id"]),
+                    "clone_title": str(it.get("clone_title") or it.get("dest_title") or it["clone_id"]),
+                    "msg_ids": [int(m) for m in (it.get("msg_ids") or [])],
+                    "text_flags": [bool(f) for f in (it.get("text_flags") or [])],
+                    "auto_pin": bool(it.get("auto_pin", False)),
+                    "mode": str(it.get("mode") or "fast"),
+                    "sender": str(it.get("sender") or "bots"),
+                    "status": "pending",
+                    "error": None,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+        await self._retry("enqueue_mirror_items", lambda: self.mirror_queue.insert_many(docs))
+        return len(docs)
+
+    async def reset_stuck_mirror_items(self) -> int:
+        """Reset any in_progress mirror_queue items back to pending after restart."""
+        res = await self._retry(
+            "reset_stuck_mirror_items",
+            lambda: self.mirror_queue.update_many(
+                {"status": "in_progress"},
+                {"$set": {"status": "pending", "updated_at": utcnow()}},
+            ),
+        )
+        return int(res.modified_count)
+
+    async def claim_next_mirror_batch(
+        self,
+        *,
+        account_id: int | None = None,
+        job_id: str | None = None,
+        max_messages: int = 10,
+    ) -> list[dict[str, Any]]:
+        """Atomically claim a ordered batch (up to max_messages) for one clone channel."""
+        paused_accs = await self._retry(
+            "find_paused_accounts_mq",
+            lambda: self.accounts.find({"paused": True}, {"user_id": 1}).to_list(length=None),
+        )
+        paused_ids = {int(a["user_id"]) for a in paused_accs}
+        if account_id is not None and int(account_id) in paused_ids:
+            return []
+
+        base_q: dict[str, Any] = {"status": "pending"}
+        if account_id is not None:
+            base_q["account_id"] = int(account_id)
+        elif paused_ids:
+            base_q["account_id"] = {"$nin": sorted(paused_ids)}
+        if job_id is not None:
+            base_q["job_id"] = job_id
+
+        first = await self._retry(
+            "claim_first_mirror_item",
+            lambda: self.mirror_queue.find_one_and_update(
+                base_q,
+                {"$set": {"status": "in_progress", "updated_at": utcnow()}},
+                sort=[("created_at", ASCENDING), ("chunk_index", ASCENDING), ("seq", ASCENDING)],
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+        if first is None:
+            return []
+
+        claimed = [first]
+        total_msgs = len(first.get("msg_ids") or [])
+        if total_msgs >= max_messages:
+            return claimed
+
+        # Coalesce consecutive pending items for the exact same (job_id, account_id, dest_id, clone_id)
+        while total_msgs < max_messages:
+            nxt = await self._retry(
+                "peek_next_mirror_item",
+                lambda: self.mirror_queue.find_one(
+                    {
+                        "job_id": first["job_id"],
+                        "account_id": int(first["account_id"]),
+                        "dest_id": int(first["dest_id"]),
+                        "clone_id": int(first["clone_id"]),
+                        "status": "pending",
+                    },
+                    sort=[("chunk_index", ASCENDING), ("seq", ASCENDING), ("created_at", ASCENDING)],
+                ),
+            )
+            if nxt is None:
+                break
+            nxt_len = len(nxt.get("msg_ids") or [])
+            if total_msgs + nxt_len > max_messages:
+                break
+            got = await self._retry(
+                "claim_next_mirror_item",
+                lambda nid=nxt["_id"]: self.mirror_queue.find_one_and_update(
+                    {"_id": nid, "status": "pending"},
+                    {"$set": {"status": "in_progress", "updated_at": utcnow()}},
+                    return_document=ReturnDocument.AFTER,
+                ),
+            )
+            if got is None:
+                break
+            claimed.append(got)
+            total_msgs += nxt_len
+        return claimed
+
+    async def has_active_job_mirrors(self, job_id: str) -> bool:
+        """Return True if unpaused accounts still have pending/in_progress mirror items for job_id."""
+        paused_accs = await self._retry(
+            "find_paused_for_job_mirrors",
+            lambda: self.accounts.find({"paused": True}, {"user_id": 1}).to_list(length=None),
+        )
+        paused_ids = [int(a["user_id"]) for a in paused_accs]
+        query: dict[str, Any] = {"job_id": job_id, "status": {"$in": ["pending", "in_progress"]}}
+        if paused_ids:
+            query["account_id"] = {"$nin": paused_ids}
+        doc = await self._retry("has_active_job_mirrors", lambda: self.mirror_queue.find_one(query, {"_id": 1}))
+        return doc is not None
+
+    async def complete_mirror_items(
+        self,
+        item_ids: list[Any],
+        clone_msg_ids_per_item: list[list[int]],
+        *,
+        pin_ok: int = 0,
+        pin_failed: int = 0,
+        pin_error: str | None = None,
+    ) -> None:
+        """Mark mirror_queue items done and persist resulting clone message IDs on chunks."""
+        now = utcnow()
+        for item_id, cids in zip(item_ids, clone_msg_ids_per_item):
+            item = await self._retry(
+                "complete_mirror_item",
+                lambda iid=item_id: self.mirror_queue.find_one_and_update(
+                    {"_id": iid},
+                    {"$set": {"status": "done", "error": None, "updated_at": now}},
+                    return_document=ReturnDocument.AFTER,
+                ),
+            )
+            if item is not None and cids:
+                await self.append_chunk_clone_sent(
+                    chunk_id=item["chunk_id"],
+                    dest_id=int(item["dest_id"]),
+                    account_id=int(item["account_id"]),
+                    clone_id=int(item["clone_id"]),
+                    clone_msg_ids=cids,
+                )
+        if item_ids and (pin_ok > 0 or pin_failed > 0):
+            first_item = await self._retry(
+                "get_first_mirror_for_pins",
+                lambda: self.mirror_queue.find_one({"_id": item_ids[0]}),
+            )
+            if first_item is not None:
+                upd: dict[str, Any] = {"$inc": {"pin_ok": int(pin_ok), "pin_failed": int(pin_failed)}}
+                if pin_error:
+                    upd["$set"] = {"pin_error": pin_error}
+                await self._retry(
+                    "update_chunk_mirror_pins",
+                    lambda cid=first_item["chunk_id"], u=upd: self.chunks.update_one({"_id": cid}, u),
+                )
+
+    async def append_chunk_clone_sent(
+        self,
+        *,
+        chunk_id: Any,
+        dest_id: int,
+        account_id: int,
+        clone_id: int,
+        clone_msg_ids: list[int],
+    ) -> None:
+        """Append clone msg_ids into chunk.sent entry for dest_id (needed for Delete)."""
+        chunk = await self._retry("get_chunk_for_clone", lambda: self.chunks.find_one({"_id": chunk_id}))
+        if chunk is None:
+            return
+        sent_list: list[dict[str, Any]] = list(chunk.get("sent") or [])
+        updated = False
+        for entry in sent_list:
+            if int(entry.get("dest_id", 0)) == int(dest_id):
+                clones = list(entry.get("clones") or [])
+                clones.append(
+                    {
+                        "account_id": int(account_id),
+                        "channel_id": int(clone_id),
+                        "msg_ids": [int(m) for m in clone_msg_ids],
+                    }
+                )
+                entry["clones"] = clones
+                updated = True
+                break
+        if updated:
+            await self._retry(
+                "save_chunk_clone_sent",
+                lambda: self.chunks.update_one({"_id": chunk_id}, {"$set": {"sent": sent_list}}),
+            )
+
+    async def release_mirror_items_pending(self, item_ids: list[Any], error: str | None = None) -> None:
+        """Return in_progress mirror_queue items back to pending."""
+        if not item_ids:
+            return
+        await self._retry(
+            "release_mirror_items_pending",
+            lambda: self.mirror_queue.update_many(
+                {"_id": {"$in": item_ids}},
+                {"$set": {"status": "pending", "error": error, "updated_at": utcnow()}},
+            ),
+        )
+
+    async def mark_mirror_items_blocked(self, account_id: int, dest_id: int, reason: str) -> int:
+        """Mark all pending/in_progress mirror items for (account_id, dest_id) mirror_blocked."""
+        await self.set_channel_mirror_blocked(dest_id, account_id, reason)
+        res = await self._retry(
+            "mark_mirror_items_blocked",
+            lambda: self.mirror_queue.update_many(
+                {"account_id": int(account_id), "dest_id": int(dest_id), "status": {"$in": ["pending", "in_progress"]}},
+                {"$set": {"status": "mirror_blocked", "error": reason, "updated_at": utcnow()}},
+            ),
+        )
+        return int(res.modified_count)
+
+    async def mark_mirror_items_error(self, item_ids: list[Any], error: str) -> None:
+        """Mark mirror_queue items as error (e.g. worker lost admin rights in clone)."""
+        if not item_ids:
+            return
+        await self._retry(
+            "mark_mirror_items_error",
+            lambda: self.mirror_queue.update_many(
+                {"_id": {"$in": item_ids}},
+                {"$set": {"status": "error", "error": error, "updated_at": utcnow()}},
+            ),
+        )
+
+    async def count_account_mirror_progress(self, account_id: int) -> dict[str, Any]:
+        """Compute message-level mirror progress & active/blocked info for an account."""
+        aid = int(account_id)
+        docs = await self._retry(
+            "count_account_mirror_progress",
+            lambda: self.mirror_queue.find({"account_id": aid}).to_list(length=None),
+        )
+        done_msgs = 0
+        total_msgs = 0
+        current_channel = ""
+        has_active = False
+        blocked_reason = None
+        error_reason = None
+        for d in docs:
+            n = len(d.get("msg_ids") or [])
+            st = d.get("status")
+            total_msgs += n
+            if st == "done":
+                done_msgs += n
+            elif st in ("pending", "in_progress"):
+                has_active = True
+                if not current_channel or st == "in_progress":
+                    current_channel = str(d.get("clone_title") or d.get("clone_id") or "")
+            elif st == "mirror_blocked" and not blocked_reason:
+                blocked_reason = str(d.get("error") or "Destination has restrict saving content")
+            elif st == "error" and not error_reason:
+                error_reason = str(d.get("error") or "Mirror error")
+        return {
+            "done_msgs": done_msgs,
+            "total_msgs": total_msgs,
+            "current_channel": current_channel,
+            "has_active": has_active,
+            "blocked_reason": blocked_reason,
+            "error_reason": error_reason,
+        }
 
     async def mark_channel_queue_done(self, item_id: Any, created_channel_id: int) -> None:
         """Mark a channel creation task as done."""

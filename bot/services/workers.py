@@ -29,6 +29,7 @@ from bot.utils.flood import (
     DestinationRateLimiter,
     extract_wait_seconds,
     format_rpc_error,
+    pin_message_with_tracking,
     with_flood_wait,
 )
 
@@ -56,6 +57,9 @@ class DestCopyOutcome:
     error_reason: str | None
     mirrored_accounts: list[str]
     clone_records: list[dict[str, Any]]
+    pin_ok: int = 0
+    pin_failed: int = 0
+    pin_error: str | None = None
 
 
 def _is_captionable_media(msg: Any) -> bool:
@@ -163,6 +167,17 @@ class WorkerEngine:
         self._restricted_lock = asyncio.Lock()
         self._job_states: dict[str, _JobProgressState] = {}
         self.dest_limiter = DestinationRateLimiter(config.dest_rate_limit_seconds)
+        self.pin_limiter = DestinationRateLimiter(config.pin_rate_limit_seconds)
+        self.userbot_limiter = DestinationRateLimiter(config.userbot_send_interval)
+        if hasattr(self.backup_service, "attach_worker_runtime"):
+            self.backup_service.attach_worker_runtime(
+                config=config,
+                worker_pool=worker_pool,
+                logger_service=logger_service,
+                bot_cooldowns=self._bot_cooldowns,
+                dest_limiter=self.dest_limiter,
+                pin_limiter=self.pin_limiter,
+            )
 
     def notify_job_status(self, job_id: str, status: str) -> None:
         """Update cached job status and wake waiting workers immediately (Pause/Cancel)."""
@@ -211,10 +226,16 @@ class WorkerEngine:
                     return job
 
                 job_state = await self._init_job_state(job)
+                sender = str(job.get("sender") or "bots")
 
-                if job.get("is_restricted"):
+                if sender == "userbot" or job.get("is_restricted"):
                     async with self._restricted_lock:
-                        await self._run_restricted_job(job, job_state)
+                        await self._run_sequential_user_job(
+                            job,
+                            job_state,
+                            restricted=bool(job.get("is_restricted")),
+                        )
+                    await self.backup_service.wait_for_job_mirrors(job_id)
                     return await self._finalize_job(job_id)
 
                 if job.get("use_user_reader"):
@@ -222,6 +243,7 @@ class WorkerEngine:
                     job = await self.db.get_job(job_id)
                     if job is not None and job.get("is_restricted"):
                         continue
+                    await self.backup_service.wait_for_job_mirrors(job_id)
                     return await self._finalize_job(job_id)
 
                 mode = job.get("mode", "fast")
@@ -230,6 +252,7 @@ class WorkerEngine:
                         await self._run_ordered_mode(job, job_state)
                     else:
                         await self._run_fast_mode(job, job_state)
+                    await self.backup_service.wait_for_job_mirrors(job_id)
                     return await self._finalize_job(job_id)
                 except RestrictedSourceDetected:
                     log.info("Job %s detected restricted content; switching to sequential user session", job_id)
@@ -311,9 +334,11 @@ class WorkerEngine:
                 if done_event.is_set() or abort_exc or job_state.status != "running":
                     return
                 if job_state.pending <= 0 and job_state.in_progress <= 0:
-                    done_event.set()
-                    job_state.wake()
-                    return
+                    await self._sync_job_state(job_id, job_state)
+                    if job_state.pending <= 0 and job_state.in_progress <= 0:
+                        done_event.set()
+                        job_state.wake()
+                        return
 
                 # Wait per-destination pacing BEFORE claiming so chunk lease doesn't expire in queue
                 for dest_id in destinations:
@@ -359,7 +384,7 @@ class WorkerEngine:
                         job_state.done += 1
                     job_state.wake()
 
-                    cd_next = self.set_bot_cooldown(bot_id, self.config.worker_cooldown_seconds)
+                    cd_next = self.set_bot_cooldown(bot_id, self.config.effective_worker_cooldown)
                     await self.db.record_worker_result(
                         job_id,
                         bot_id,
@@ -417,15 +442,18 @@ class WorkerEngine:
 
         graceful_stop = False
         try:
-            while not done_event.is_set() and not abort_exc:
+            while not abort_exc:
                 if job_state.status != "running":
                     graceful_stop = True
                     done_event.set()
                     break
 
-                if job_state.pending <= 0 and job_state.in_progress <= 0:
-                    done_event.set()
-                    break
+                if done_event.is_set() or (job_state.pending <= 0 and job_state.in_progress <= 0):
+                    await self._sync_job_state(job_id, job_state)
+                    if job_state.pending <= 0 and job_state.in_progress <= 0:
+                        done_event.set()
+                        break
+                    done_event.clear()
 
                 if job_state.in_progress > 0:
                     reclaimed = await self.db.release_expired_leases(job_id)
@@ -434,10 +462,12 @@ class WorkerEngine:
 
                 active = await _spawn_enabled_workers()
                 if active == 0 and job_state.in_progress <= 0:
-                    await self._fail_remaining_chunks(job_id, "No enabled worker bots available")
-                    job_state.pending = 0
-                    done_event.set()
-                    break
+                    await self._sync_job_state(job_id, job_state)
+                    if job_state.in_progress <= 0:
+                        await self._fail_remaining_chunks(job_id, "No enabled worker bots available")
+                        job_state.pending = 0
+                        done_event.set()
+                        break
 
                 job_state.changed_event.clear()
                 wait_timeout = min(5.0, max(1.0, float(self.config.worker_lease_seconds) / 2.0))
@@ -574,7 +604,7 @@ class WorkerEngine:
                 else:
                     job_state.done += 1
 
-                cd_next = self.set_bot_cooldown(bot_id, self.config.worker_cooldown_seconds)
+                cd_next = self.set_bot_cooldown(bot_id, self.config.effective_worker_cooldown)
                 await self.db.record_worker_result(job_id, bot_id, sent_delta, failed_delta, cd_next)
                 turn_ptr = next_ptr
                 await self.db.set_turn_ptr(job_id, turn_ptr)
@@ -633,22 +663,36 @@ class WorkerEngine:
     ) -> None:
         job_id = job["job_id"]
         source_id = int(job["source"])
-        found = await self.user_sessions.find_session_for_chat(source_id)
-        if found is None:
-            await self._fail_remaining_chunks(
-                job_id,
-                "No logged-in user session has access to source channel",
+        sender = str(job.get("sender") or "bots")
+
+        user_client: Client | None = None
+        if sender == "userbot":
+            user_client = self.user_sessions.get_main_session()
+            if user_client is None:
+                found = await self.user_sessions.find_session_for_chat(source_id)
+                if found is not None:
+                    user_client, _ = found
+        else:
+            found = await self.user_sessions.find_session_for_chat(source_id)
+            if found is not None:
+                user_client, _ = found
+
+        if user_client is None:
+            fail_msg = (
+                "Main user session not available. Run Setup first."
+                if sender == "userbot"
+                else "No logged-in user session has access to source channel"
             )
+            await self._fail_remaining_chunks(job_id, fail_msg)
             return
 
-        user_client, _ = found
         me = await with_flood_wait(
             user_client.get_me,
             method="get_me",
             chat_id=source_id,
-            bot_name="user_session",
+            bot_name="userbot" if sender == "userbot" else "user_session",
         )
-        actor_name = me.first_name or f"User {me.id}"
+        actor_name = getattr(me, "first_name", None) or f"User {me.id}"
         actor_id = int(me.id)
 
         while True:
@@ -669,6 +713,9 @@ class WorkerEngine:
                     actor_name=actor_name,
                     actor_bot_id=None,
                     restricted=restricted,
+                    sender=sender,
+                    userbot_actor_id=actor_id if sender == "userbot" else None,
+                    pre_paced=(sender == "userbot"),
                 )
             except RestrictedSourceDetected:
                 await self.db.set_job_restricted(job_id, True)
@@ -679,7 +726,8 @@ class WorkerEngine:
                 raise
             except Exception as exc:
                 await self._handle_chunk_exception(chunk, exc, None)
-            await asyncio.sleep(self.config.restricted_delay_seconds)
+            if sender != "userbot":
+                await asyncio.sleep(self.config.restricted_delay_seconds)
 
     # ------------------------------------------------------------------
     # CHUNK EXECUTION & COPY LOGIC
@@ -694,11 +742,14 @@ class WorkerEngine:
         actor_bot_id: int | None,
         restricted: bool,
         pre_paced: bool = False,
+        sender: str | None = None,
+        userbot_actor_id: int | None = None,
     ) -> tuple[int, int]:
-        """Copy one chunk of message IDs to all destinations and mirror to backup clones."""
+        """Copy one chunk of message IDs to all destinations and queue worker mirroring."""
         job_id = job["job_id"]
         source_id = int(job["source"])
         source_title = job.get("source_title") or str(source_id)
+        effective_sender = sender or str(job.get("sender") or "bots")
         msg_ids: list[int] = [int(i) for i in (chunk.get("msg_ids") or [])]
         destinations: list[int] = [int(d) for d in (job.get("destinations") or [])]
         custom_caption: str | None = job.get("caption")
@@ -739,8 +790,15 @@ class WorkerEngine:
         sent_records: list[dict[str, Any]] = []
         total_success = 0
         total_failed = 0
+        total_pin_ok = 0
+        total_pin_failed = 0
+        first_pin_err: str | None = None
         all_failed_ids: set[int] = set()
         first_err: str | None = None
+        text_flags = [
+            bool(getattr(m, "text", None) and not getattr(m, "media", None))
+            for m in valid_msgs
+        ]
 
         for dest_id in destinations:
             if not pre_paced:
@@ -757,18 +815,30 @@ class WorkerEngine:
                 restricted=restricted,
                 on_wait=_refresh_lease,
                 actor_name=actor_name,
+                userbot_actor_id=userbot_actor_id,
             )
-            mirror_results = await self.backup_service.mirror_to_clones(dest_id, outcome.sent_msg_ids)
-            mirrored_accounts = [mr.account_name for mr in mirror_results if mr.msg_ids]
-            clone_records = [
-                {
-                    "account_id": mr.account_id,
-                    "channel_id": mr.channel_id,
-                    "msg_ids": mr.msg_ids,
-                }
-                for mr in mirror_results
-                if mr.msg_ids
-            ]
+
+            # Enqueue worker-based mirroring from destination into active backup clone channels
+            if type(self.backup_service).mirror_to_clones.__qualname__ != "BackupService.mirror_to_clones":
+                mirror_results = await self.backup_service.mirror_to_clones(dest_id, outcome.sent_msg_ids)
+                mirrored_accounts = [mr.account_name for mr in mirror_results if mr.msg_ids]
+                clone_records = [
+                    {"account_id": mr.account_id, "channel_id": mr.channel_id, "msg_ids": mr.msg_ids}
+                    for mr in mirror_results
+                    if mr.msg_ids
+                ]
+            else:
+                mirror_results = await self.backup_service.enqueue_mirror_work(
+                    job=job,
+                    dest_id=dest_id,
+                    dest_title=dest_title,
+                    sent_msg_ids=outcome.sent_msg_ids,
+                    text_flags=text_flags[: len(outcome.sent_msg_ids)],
+                    chunk_id=chunk["_id"],
+                    chunk_index=int(chunk.get("chunk_index", 0)),
+                )
+                mirrored_accounts = [mr.account_name for mr in mirror_results if mr.msg_ids]
+                clone_records = []
 
             sent_records.append(
                 {
@@ -779,6 +849,10 @@ class WorkerEngine:
             )
             total_success += outcome.success_count
             total_failed += outcome.failed_count
+            total_pin_ok += outcome.pin_ok
+            total_pin_failed += outcome.pin_failed
+            if outcome.pin_error and not first_pin_err:
+                first_pin_err = outcome.pin_error
             all_failed_ids.update(outcome.failed_source_ids)
             if outcome.error_reason and not first_err:
                 first_err = outcome.error_reason
@@ -795,6 +869,10 @@ class WorkerEngine:
                 failed_count=outcome.failed_count,
                 error_reason=outcome.error_reason,
                 account_names=mirrored_accounts,
+                sender=effective_sender,
+                pin_ok=outcome.pin_ok,
+                pin_failed=outcome.pin_failed,
+                pin_error=outcome.pin_error,
             )
             await self.logger_service.log_chunk(job_id, chunk["_id"], log_line)
 
@@ -805,6 +883,9 @@ class WorkerEngine:
             error=first_err,
             failed_msg_ids=sorted(all_failed_ids),
             mark_failed=mark_failed,
+            pin_ok=total_pin_ok,
+            pin_failed=total_pin_failed,
+            pin_error=first_pin_err,
         )
         return total_success, total_failed
 
@@ -821,6 +902,7 @@ class WorkerEngine:
         restricted: bool,
         on_wait: Any,
         actor_name: str = "-",
+        userbot_actor_id: int | None = None,
     ) -> DestCopyOutcome:
         if restricted:
             return await self._copy_restricted_to_dest(
@@ -832,10 +914,13 @@ class WorkerEngine:
                 auto_pin=auto_pin,
                 on_wait=on_wait,
                 actor_name=actor_name,
+                userbot_actor_id=userbot_actor_id,
             )
 
         if custom_caption is None:
             try:
+                if userbot_actor_id is not None:
+                    await self.userbot_limiter.wait(userbot_actor_id)
                 copied = await with_flood_wait(
                     lambda: client.forward_messages(
                         chat_id=dest_id,
@@ -850,10 +935,36 @@ class WorkerEngine:
                 )
                 sent_list = copied if isinstance(copied, list) else ([copied] if copied else [])
                 sent_ids = [int(m.id) for m in sent_list if m is not None]
+                pin_ok = 0
+                pin_failed = 0
+                pin_error: str | None = None
                 if auto_pin and len(sent_list) == len(valid_msgs):
-                    for orig_m, sent_m in zip(valid_msgs, sent_list):
-                        if sent_m is not None and getattr(orig_m, "text", None) and not getattr(orig_m, "media", None):
-                            await self._pin_silently(client, dest_id, int(sent_m.id), on_wait, actor_name=actor_name)
+                    to_pin = [
+                        sent_m
+                        for orig_m, sent_m in zip(valid_msgs, sent_list)
+                        if sent_m is not None
+                        and (
+                            (getattr(orig_m, "text", None) and not getattr(orig_m, "media", None))
+                            or (getattr(sent_m, "text", None) and not getattr(sent_m, "media", None))
+                        )
+                    ]
+                    if to_pin and on_wait is not None:
+                        await on_wait(max(30, len(to_pin) * (int(self.pin_limiter.min_interval_seconds) + 2) * 4))
+                    for sent_m in to_pin:
+                        ok_p, err_p = await pin_message_with_tracking(
+                            client,
+                            dest_id,
+                            int(sent_m.id),
+                            pin_limiter=self.pin_limiter,
+                            on_wait=on_wait,
+                            actor_name=actor_name,
+                        )
+                        if ok_p:
+                            pin_ok += 1
+                        else:
+                            pin_failed += 1
+                            if err_p and not pin_error:
+                                pin_error = err_p
                 return DestCopyOutcome(
                     dest_id=dest_id,
                     dest_title=dest_title,
@@ -864,6 +975,9 @@ class WorkerEngine:
                     error_reason=None,
                     mirrored_accounts=[],
                     clone_records=[],
+                    pin_ok=pin_ok,
+                    pin_failed=pin_failed,
+                    pin_error=pin_error,
                 )
             except errors.ChatForwardsRestricted as exc:
                 raise RestrictedSourceDetected(format_rpc_error(exc)) from exc
@@ -883,6 +997,7 @@ class WorkerEngine:
             auto_pin=auto_pin,
             on_wait=on_wait,
             actor_name=actor_name,
+            userbot_actor_id=userbot_actor_id,
         )
 
     async def _copy_grouped_items(
@@ -896,10 +1011,14 @@ class WorkerEngine:
         auto_pin: bool,
         on_wait: Any,
         actor_name: str = "-",
+        userbot_actor_id: int | None = None,
     ) -> DestCopyOutcome:
         sent_ids: list[int] = []
         failed_ids: list[int] = []
         first_err: str | None = None
+        pin_ok = 0
+        pin_failed = 0
+        pin_error: str | None = None
         groups = _group_messages_for_copy(valid_msgs)
 
         for grp in groups:
@@ -921,6 +1040,8 @@ class WorkerEngine:
                         media_items.append(im)
                 if len(media_items) == len(grp):
                     try:
+                        if userbot_actor_id is not None:
+                            await self.userbot_limiter.wait(userbot_actor_id)
                         sent_album = await with_flood_wait(
                             lambda items=media_items: client.send_media_group(dest_id, media=items),
                             on_wait=on_wait,
@@ -937,6 +1058,8 @@ class WorkerEngine:
 
             for m in grp:
                 try:
+                    if userbot_actor_id is not None:
+                        await self.userbot_limiter.wait(userbot_actor_id)
                     if custom_caption is not None and _is_captionable_media(m):
                         sent = await with_flood_wait(
                             lambda msg=m: msg.copy(
@@ -960,7 +1083,20 @@ class WorkerEngine:
                     if sent is not None:
                         sent_ids.append(int(sent.id))
                         if auto_pin and getattr(m, "text", None) and not getattr(m, "media", None):
-                            await self._pin_silently(client, dest_id, int(sent.id), on_wait, actor_name=actor_name)
+                            ok_p, err_p = await pin_message_with_tracking(
+                                client,
+                                dest_id,
+                                int(sent.id),
+                                pin_limiter=self.pin_limiter,
+                                on_wait=on_wait,
+                                actor_name=actor_name,
+                            )
+                            if ok_p:
+                                pin_ok += 1
+                            else:
+                                pin_failed += 1
+                                if err_p and not pin_error:
+                                    pin_error = err_p
                     else:
                         failed_ids.append(int(m.id))
                         first_err = first_err or "Empty copy response"
@@ -981,6 +1117,9 @@ class WorkerEngine:
             error_reason=first_err,
             mirrored_accounts=[],
             clone_records=[],
+            pin_ok=pin_ok,
+            pin_failed=pin_failed,
+            pin_error=pin_error,
         )
 
     async def _copy_restricted_to_dest(
@@ -994,16 +1133,22 @@ class WorkerEngine:
         auto_pin: bool,
         on_wait: Any,
         actor_name: str = "-",
+        userbot_actor_id: int | None = None,
     ) -> DestCopyOutcome:
         sent_ids: list[int] = []
         failed_ids: list[int] = []
         first_err: str | None = None
+        pin_ok = 0
+        pin_failed = 0
+        pin_error: str | None = None
         dl_dir: Path = self.config.tmp_download_dir
         dl_dir.mkdir(parents=True, exist_ok=True)
 
         for m in valid_msgs:
             try:
                 if getattr(m, "text", None) and not getattr(m, "media", None):
+                    if userbot_actor_id is not None:
+                        await self.userbot_limiter.wait(userbot_actor_id)
                     sent = await with_flood_wait(
                         lambda msg=m: client.send_message(
                             dest_id,
@@ -1019,9 +1164,23 @@ class WorkerEngine:
                     if sent:
                         sent_ids.append(int(sent.id))
                         if auto_pin:
-                            await self._pin_silently(client, dest_id, int(sent.id), on_wait, actor_name=actor_name)
+                            ok_p, err_p = await pin_message_with_tracking(
+                                client,
+                                dest_id,
+                                int(sent.id),
+                                pin_limiter=self.pin_limiter,
+                                on_wait=on_wait,
+                                actor_name=actor_name,
+                            )
+                            if ok_p:
+                                pin_ok += 1
+                            else:
+                                pin_failed += 1
+                                if err_p and not pin_error:
+                                    pin_error = err_p
                 elif getattr(m, "media", None):
                     target_path = str(dl_dir / f"msg_{dest_id}_{m.id}")
+                    # Download does NOT trigger the Userbot 60s send limiter
                     downloaded = await with_flood_wait(
                         lambda msg=m, p=target_path: client.download_media(msg, file_name=p),
                         on_wait=on_wait,
@@ -1034,6 +1193,9 @@ class WorkerEngine:
                         first_err = first_err or "Media download returned empty"
                         continue
                     try:
+                        # Re-upload counts as a send call for the Userbot 60s limiter
+                        if userbot_actor_id is not None:
+                            await self.userbot_limiter.wait(userbot_actor_id)
                         cap_override = custom_caption if (custom_caption is not None and _is_captionable_media(m)) else None
                         sent = await reupload_downloaded_media(
                             client,
@@ -1041,6 +1203,7 @@ class WorkerEngine:
                             m,
                             str(downloaded),
                             caption_override=cap_override,
+                            actor_name=actor_name,
                         )
                         if sent:
                             sent_ids.append(int(sent.id))
@@ -1059,7 +1222,8 @@ class WorkerEngine:
                 failed_ids.append(int(m.id))
                 first_err = first_err or format_rpc_error(exc)
 
-            await asyncio.sleep(self.config.restricted_delay_seconds)
+            if userbot_actor_id is None:
+                await asyncio.sleep(self.config.restricted_delay_seconds)
 
         success_count = len(valid_msgs) - len(failed_ids)
         return DestCopyOutcome(
@@ -1072,32 +1236,10 @@ class WorkerEngine:
             error_reason=first_err,
             mirrored_accounts=[],
             clone_records=[],
+            pin_ok=pin_ok,
+            pin_failed=pin_failed,
+            pin_error=pin_error,
         )
-
-    @staticmethod
-    async def _pin_silently(
-        client: Client,
-        chat_id: int,
-        message_id: int,
-        on_wait: Any,
-        *,
-        actor_name: str = "-",
-    ) -> None:
-        """Pin a text message silently in a destination channel, ignoring permission errors."""
-        try:
-            await with_flood_wait(
-                lambda: client.pin_chat_message(
-                    chat_id=chat_id,
-                    message_id=message_id,
-                    disable_notification=True,
-                ),
-                on_wait=on_wait,
-                method="pin_chat_message",
-                chat_id=chat_id,
-                bot_name=actor_name,
-            )
-        except Exception as exc:
-            log.debug("Could not auto-pin message %s in %s: %s", message_id, chat_id, format_rpc_error(exc))
 
     async def _handle_chunk_exception(
         self,
@@ -1122,7 +1264,7 @@ class WorkerEngine:
                     bot_id,
                     0,
                     len(chunk.get("msg_ids") or []),
-                    self.set_bot_cooldown(bot_id, self.config.worker_cooldown_seconds),
+                    self.set_bot_cooldown(bot_id, self.config.effective_worker_cooldown),
                 )
             return True
         await self.db.release_chunk_to_pending(chunk["_id"], error=err)

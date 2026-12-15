@@ -69,6 +69,7 @@ async def run_bot() -> None:
     await ctx.user_sessions.start_all()
     await ctx.logger_service.start()
     await ctx.queue_service.start()
+    await ctx.backup_service.start()
 
     resumed = await ctx.forwarder.resume_unfinished_jobs()
     if resumed:
@@ -78,7 +79,12 @@ async def run_bot() -> None:
         await idle()
     finally:
         log.info("Shutting down Advanced Forward & Backup Bot...")
+        for watcher in list(ctx._status_watchers.values()):
+            if not watcher.done():
+                watcher.cancel()
+        ctx._status_watchers.clear()
         await ctx.forwarder.stop_all()
+        await ctx.backup_service.stop()
         await ctx.queue_service.stop()
         await ctx.logger_service.stop()
         await ctx.worker_pool.stop_all()

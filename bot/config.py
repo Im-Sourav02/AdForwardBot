@@ -69,10 +69,18 @@ class Config:
     mongo_db_name: str = "advanced_forward_bot"
     user_session_string: str = ""
     chunk_size: int = 10
+    worker_chunk_size: int | None = None
     worker_cooldown_seconds: int = 60
+    worker_cooldown: int | None = None
+    userbot_send_interval: float = 60.0
     worker_lease_seconds: int = 30
-    channel_create_delay_seconds: float = 15.0
+    channel_create_delay_seconds: float = 45.0
+    channel_create_interval: float | None = None
     channel_create_max_attempts: int = 5
+    promote_interval: float = 3.0
+    pin_rate_limit_seconds: float = 3.0
+    account_status_refresh_seconds: float = 5.0
+    account_status_timeout_seconds: float = 600.0
     restricted_delay_seconds: float = 2.0
     delete_batch_size: int = 100
     delete_batch_delay_seconds: float = 1.5
@@ -87,6 +95,24 @@ class Config:
     setup_timeout_seconds: float = 300.0
     config_workers_timeout_seconds: float = 300.0
     tmp_download_dir: Path = Path("tmp_downloads")
+
+    @property
+    def effective_worker_chunk_size(self) -> int:
+        """Return configured worker chunk size (WORKER_CHUNK_SIZE or fallback chunk_size)."""
+        val = self.worker_chunk_size if self.worker_chunk_size is not None else self.chunk_size
+        return max(1, int(val))
+
+    @property
+    def effective_worker_cooldown(self) -> int:
+        """Return configured worker cooldown in seconds (WORKER_COOLDOWN or fallback)."""
+        val = self.worker_cooldown if self.worker_cooldown is not None else self.worker_cooldown_seconds
+        return max(0, int(val))
+
+    @property
+    def effective_channel_create_interval(self) -> float:
+        """Return configured channel creation interval in seconds (CHANNEL_CREATE_INTERVAL or fallback)."""
+        val = self.channel_create_interval if self.channel_create_interval is not None else self.channel_create_delay_seconds
+        return max(0.0, float(val))
 
     @classmethod
     def from_env(cls, env_path: str | Path | None = None) -> Config:
@@ -104,6 +130,22 @@ class Config:
                 "ENCRYPTION_KEY must be a valid URL-safe base64-encoded 32-byte Fernet key."
             ) from exc
 
+        worker_chunk = (
+            _int_env("WORKER_CHUNK_SIZE", 10)
+            if os.getenv("WORKER_CHUNK_SIZE", "").strip()
+            else _int_env("CHUNK_SIZE", 10)
+        )
+        worker_cd = (
+            _int_env("WORKER_COOLDOWN", 60)
+            if os.getenv("WORKER_COOLDOWN", "").strip()
+            else _int_env("WORKER_COOLDOWN_SECONDS", 60)
+        )
+        create_int = (
+            _float_env("CHANNEL_CREATE_INTERVAL", 45.0)
+            if os.getenv("CHANNEL_CREATE_INTERVAL", "").strip()
+            else _float_env("CHANNEL_CREATE_DELAY_SECONDS", 45.0)
+        )
+
         return cls(
             bot_token=_require_env("BOT_TOKEN"),
             api_id=_int_env("API_ID"),
@@ -115,11 +157,19 @@ class Config:
             mongo_db_name=os.getenv("MONGO_DB_NAME", "advanced_forward_bot").strip()
             or "advanced_forward_bot",
             user_session_string=os.getenv("USER_SESSION_STRING", "").strip(),
-            chunk_size=max(1, _int_env("CHUNK_SIZE", 10)),
-            worker_cooldown_seconds=max(1, _int_env("WORKER_COOLDOWN_SECONDS", 60)),
+            chunk_size=max(1, worker_chunk),
+            worker_chunk_size=max(1, worker_chunk),
+            worker_cooldown_seconds=max(1, worker_cd),
+            worker_cooldown=max(1, worker_cd),
+            userbot_send_interval=max(0.0, _float_env("USERBOT_SEND_INTERVAL", 60.0)),
             worker_lease_seconds=max(5, _int_env("WORKER_LEASE_SECONDS", 30)),
-            channel_create_delay_seconds=max(1.0, _float_env("CHANNEL_CREATE_DELAY_SECONDS", 15.0)),
+            channel_create_delay_seconds=max(0.0, create_int),
+            channel_create_interval=max(0.0, create_int),
             channel_create_max_attempts=max(1, _int_env("CHANNEL_CREATE_MAX_ATTEMPTS", 5)),
+            promote_interval=max(0.0, _float_env("PROMOTE_INTERVAL", 3.0)),
+            pin_rate_limit_seconds=max(0.0, _float_env("PIN_RATE_LIMIT_SECONDS", 3.0)),
+            account_status_refresh_seconds=max(1.0, _float_env("ACCOUNT_STATUS_REFRESH_SECONDS", 5.0)),
+            account_status_timeout_seconds=max(10.0, _float_env("ACCOUNT_STATUS_TIMEOUT_SECONDS", 600.0)),
             restricted_delay_seconds=max(0.5, _float_env("RESTRICTED_DELAY_SECONDS", 2.0)),
             delete_batch_size=max(1, min(100, _int_env("DELETE_BATCH_SIZE", 100))),
             delete_batch_delay_seconds=max(0.5, _float_env("DELETE_BATCH_DELAY_SECONDS", 1.5)),

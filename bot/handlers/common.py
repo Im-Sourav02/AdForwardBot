@@ -52,6 +52,8 @@ async def require_admin_message(ctx: AppContext, message: Message) -> int | None
     admin_doc = await ctx.db.get_admin(uid)
     if admin_doc is not None:
         await _sync_unknown_admin_name(ctx, admin_doc, user)
+        if hasattr(ctx, "stop_account_status_watch"):
+            ctx.stop_account_status_watch(uid)
         return uid
     await reply_ui(message, "Access denied. This bot is restricted to admins.")
     return None
@@ -72,4 +74,9 @@ async def require_admin_callback(ctx: AppContext, query: CallbackQuery) -> int |
     if not ctx.rate_limiter.allow(uid):
         await answer_ui(query, "Slow down, please wait a moment.")
         return None
+    data = str(getattr(query, "data", "") or "")
+    if hasattr(ctx, "stop_account_status_watch") and not (
+        data.startswith("acc:") or data.startswith("acc_pause:") or data.startswith("acc_resume:")
+    ):
+        ctx.stop_account_status_watch(uid)
     return uid

@@ -278,6 +278,11 @@ class DeletionService:
             acc = self.user_sessions.get_session(clone_account_id)
             if acc is not None:
                 candidates.append((acc, f"Account {clone_account_id}"))
+            bots = await self.db.list_bots(enabled_only=True)
+            for b in bots:
+                wc = self.worker_pool.get_client(int(b["bot_id"]))
+                if wc is not None and all(c is not wc for c, _ in candidates):
+                    candidates.append((wc, b.get("name") or f"Bot {b['bot_id']}"))
             return candidates
 
         bots = await self.db.list_bots(enabled_only=True)

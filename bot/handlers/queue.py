@@ -7,6 +7,7 @@ from pyrogram.types import CallbackQuery
 
 from bot.app import AppContext
 from bot.handlers.common import require_admin_callback
+from bot.services.forwarder import estimate_job_eta_seconds, format_duration
 from bot.ui.menus import (
     completion_delete_keyboard,
     queue_clear_confirm_menu,
@@ -40,7 +41,20 @@ async def _show_queue_job_detail(ctx: AppContext, query: CallbackQuery, job_id: 
     creator_name = (creator_adm.get("name") or "").strip() if creator_adm else ""
     creator_label = f"{creator_name} ({creator_id})" if creator_name else str(creator_id)
 
-    text, markup = queue_job_detail_menu(job, dest_titles, done_chunks, creator_label)
+    eta_val = job.get("eta_seconds")
+    if eta_val is None:
+        sender = str(job.get("sender") or "bots")
+        workers = await ctx.db.list_bots(enabled_only=True) if sender == "bots" else []
+        eta_val = estimate_job_eta_seconds(
+            msg_count=abs(int(job["last_id"]) - int(job["first_id"])) + 1,
+            dest_count=max(1, len(job.get("destinations") or [])),
+            sender=sender,
+            config=ctx.config,
+            worker_count=max(1, len(workers)),
+        )
+    eta_text = format_duration(float(eta_val))
+
+    text, markup = queue_job_detail_menu(job, dest_titles, done_chunks, creator_label, eta_text=eta_text)
     await edit_ui(query, text, reply_markup=markup)
     return True
 

@@ -142,32 +142,92 @@ def accounts_menu(
         f"<b>Backup Accounts</b>\n"
         f"Connected accounts: <code>{len(accounts)}</code>\n"
         f"Pending clone creations: <code>{pending_queue}</code>\n\n"
-        "Backup accounts create mirror channels and clone forwarded batches."
+        "Backup accounts own clone channels mirrored by workers."
     )
-    rows = [
-        [btn(_truncate_label(acc.get("name") or str(acc["user_id"])), f"acc:v:{acc['user_id']}")]
-        for acc in accounts
-    ]
+    rows = []
+    for acc in accounts:
+        raw_name = acc.get("name") or str(acc["user_id"])
+        if acc.get("paused"):
+            raw_name = f"{raw_name} (Paused)"
+        rows.append([btn(_truncate_label(raw_name), f"acc:{acc['user_id']}")])
     rows.append([btn("Add Backup Account", "acc:add", style=ButtonStyle.PRIMARY)])
     rows.append([btn("Back", "m:home")])
     return text, InlineKeyboardMarkup(rows)
 
 
-def account_detail_menu(account: dict[str, Any], clone_count: int) -> tuple[str, InlineKeyboardMarkup]:
-    """Build single backup account detail view."""
-    uid = account["user_id"]
+def account_status_menu(
+    account: dict[str, Any],
+    *,
+    state_label: str,
+    now_line: str,
+    last_activity: str,
+    clone_count: int = 0,
+    error_text: str | None = None,
+    disable_resume: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build live backup account status screen with Pause/Resume, Remove, and Back."""
+    uid = int(account["user_id"])
     name = esc(account.get("name") or str(uid))
     uname = account.get("username")
-    uname_line = f"\nUsername: @{uname}" if uname else ""
+    uname_line = f" (@{uname})" if uname else ""
+    error_block = f"\nReason: {esc(error_text)}" if error_text else ""
     text = (
-        f"<b>Backup Account</b>\n\n"
-        f"Name: <b>{name}</b>\n"
-        f"User ID: <code>{uid}</code>"
-        f"{uname_line}\n"
+        f"<b>Account Status</b>\n\n"
+        f"Account: <b>{name}</b>{uname_line} (<code>{uid}</code>)\n"
+        f"State: <b>{esc(state_label)}</b>\n"
+        f"Now: {esc(now_line)}\n"
+        f"Last activity: <code>{esc(last_activity)}</code>\n"
         f"Clone channels: <code>{clone_count}</code>"
+        f"{error_block}"
     )
-    markup = InlineKeyboardMarkup([[btn("Back", "m:acc")]])
+
+    show_resume = state_label in ("Paused", "Error")
+    if show_resume:
+        if disable_resume:
+            row0 = [btn("Remove", f"acc_rm:{uid}", style=ButtonStyle.DANGER)]
+        else:
+            row0 = [
+                btn("Resume", f"acc_resume:{uid}", style=ButtonStyle.SUCCESS),
+                btn("Remove", f"acc_rm:{uid}", style=ButtonStyle.DANGER),
+            ]
+    else:
+        row0 = [
+            btn("Pause", f"acc_pause:{uid}", style=ButtonStyle.PRIMARY),
+            btn("Remove", f"acc_rm:{uid}", style=ButtonStyle.DANGER),
+        ]
+    markup = InlineKeyboardMarkup([row0, [btn("Back", "m:acc")]])
     return text, markup
+
+
+def account_remove_confirm_menu(account: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation before removing a backup account (clones stay on Telegram)."""
+    uid = int(account["user_id"])
+    name = esc(account.get("name") or str(uid))
+    text = (
+        f"<b>Remove Backup Account?</b>\n\n"
+        f"Sure? This stops tasks for <b>{name}</b> (<code>{uid}</code>), removes its saved session, "
+        "and deletes clone mappings. Cloned Telegram channels will NOT be deleted."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"acc_rm_yes:{uid}", style=ButtonStyle.DANGER),
+                btn("Cancel", f"acc:{uid}"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def account_detail_menu(account: dict[str, Any], clone_count: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Backward-compatible wrapper around account_status_menu."""
+    return account_status_menu(
+        account,
+        state_label="Paused" if account.get("paused") else "Idle",
+        now_line="Idle: all caught up",
+        last_activity="Unknown",
+        clone_count=clone_count,
+    )
 
 
 # ------------------------------------------------------------------
@@ -481,6 +541,37 @@ def forward_mode_menu(
     return text, markup
 
 
+def forward_sender_menu() -> tuple[str, InlineKeyboardMarkup]:
+    """Ask which sender (Bots or Userbot) to use at the start of the Forward flow."""
+    text = "<b>Send with?</b>\n\nChoose whether worker bots or your Userbot main session will copy messages."
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Bots", "fw_sender:bots", style=ButtonStyle.PRIMARY),
+                btn("Userbot", "fw_sender:userbot"),
+            ],
+            [btn("Cancel", "fw:x", style=ButtonStyle.DANGER)],
+        ]
+    )
+    return text, markup
+
+
+def forward_restricted_switch_menu(source_title: str) -> tuple[str, InlineKeyboardMarkup]:
+    """Prompt to switch to Userbot when Bots was selected for a restricted source."""
+    text = (
+        f"<b>Restricted Source</b>\n\n"
+        f"Source: <b>{esc(source_title)}</b>\n\n"
+        "This source is restricted and needs the Userbot"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [btn("Switch to Userbot", "fw_switch_userbot", style=ButtonStyle.PRIMARY)],
+            [btn("Cancel", "fw:x", style=ButtonStyle.DANGER)],
+        ]
+    )
+    return text, markup
+
+
 def forward_start_menu(
     source_title: str,
     first_id: int,
@@ -489,28 +580,39 @@ def forward_start_menu(
     mode: str,
     caption: str | None,
     is_restricted: bool,
+    sender: str = "bots",
+    eta_text: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build the final Start confirmation screen for a Forward job."""
     low, high = min(first_id, last_id), max(first_id, last_id)
     count = high - low + 1
     dest_lines = ", ".join(esc(t) for t in dest_titles)
     cap_label = "Custom caption" if caption else "Original caption"
-    mode_label = "Ordered" if mode == "ordered" else "Fast"
-    restricted_line = "\nRestricted mode: Yes (user session download/re-upload)" if is_restricted else ""
+    sender_label = "Userbot" if sender == "userbot" else "Bots"
+    mode_line = "" if sender == "userbot" else f"\nMode: <b>{'Ordered' if mode == 'ordered' else 'Fast'}</b>"
+    eta_line = f"\nEstimated time: <code>~{esc(eta_text)}</code>" if eta_text else ""
+    restricted_line = (
+        "\nRestricted mode: Yes (download and re-upload)"
+        if is_restricted
+        else ""
+    )
     text = (
         f"<b>Ready to Start</b>\n\n"
+        f"Sender: <b>{sender_label}</b>\n"
         f"Source: <b>{esc(source_title)}</b>\n"
         f"Messages: <code>{low}</code> - <code>{high}</code> (<code>{count}</code>)\n"
-        f"Destinations (<code>{len(dest_titles)}</code>): {dest_lines}\n"
-        f"Mode: <b>{mode_label}</b>\n"
+        f"Destinations (<code>{len(dest_titles)}</code>): {dest_lines}"
+        f"{mode_line}\n"
         f"Caption: {cap_label}"
+        f"{eta_line}"
         f"{restricted_line}"
     )
+    back_cb = "fw:back:ch" if sender == "userbot" else "fw:back:m"
     markup = InlineKeyboardMarkup(
         [
             [btn("Start", "fw:go", style=ButtonStyle.PRIMARY)],
             [
-                btn("Back", "fw:back:m"),
+                btn("Back", back_cb),
                 btn("Cancel", "fw:x", style=ButtonStyle.DANGER),
             ],
         ]
@@ -551,6 +653,9 @@ def completion_delete_menu(
     total_failed: int,
     elapsed_text: str,
     has_failures: bool,
+    pin_ok: int = 0,
+    pin_failed: int = 0,
+    pin_error: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build the batch completion message + delete selection menu."""
     source_title = esc(job.get("source_title") or str(job.get("source")))
@@ -560,12 +665,17 @@ def completion_delete_menu(
         if total_failed > 0
         else f"Count: <code>{total_sent}</code> messages"
     )
+    pin_line = ""
+    if job.get("auto_pin") or pin_ok > 0 or pin_failed > 0:
+        err_suffix = f" ({esc(pin_error)})" if (pin_failed > 0 and pin_error) else ""
+        pin_line = f"\nPinned <code>{pin_ok}</code>, failed <code>{pin_failed}</code>{err_suffix}"
     text = (
         f"<b>Forward Batch Complete</b>\n\n"
         f"Source: <b>{source_title}</b>\n"
         f"{status_line}\n"
         f"Destinations (<code>{len(job.get('destinations') or [])}</code>): {dest_str}\n"
-        f"Time taken: <code>{esc(elapsed_text)}</code>\n\n"
+        f"Time taken: <code>{esc(elapsed_text)}</code>"
+        f"{pin_line}\n\n"
         "Select the things you want to delete"
     )
     sel = job.get("delete_selection") or {"details": False, "messages": False, "source": False}
@@ -722,6 +832,7 @@ def queue_job_detail_menu(
     dest_titles: list[str],
     done_chunks: int,
     creator_label: str,
+    eta_text: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build detailed view for a running, queued, or paused job."""
     first_link = _build_post_link(job, int(job["first_id"]))
@@ -729,13 +840,22 @@ def queue_job_detail_menu(
     dest_str = ", ".join(esc(t) for t in dest_titles) if dest_titles else str(len(job.get("destinations") or []))
     status_val = str(job.get("status") or "queued")
     status_label = status_val.title()
-    mode_label = str(job.get("mode") or "fast").title()
+    sender = str(job.get("sender") or "bots")
+    sender_label = "Userbot" if sender == "userbot" else "Bots"
+    mode_line = (
+        ""
+        if sender == "userbot"
+        else f"\nMode: <b>{esc(str(job.get('mode') or 'fast').title())}</b>"
+    )
+    eta_line = f"\nEstimated time: <code>~{esc(eta_text)}</code>" if eta_text else ""
     total_chunks = int(job.get("total_chunks") or 0)
     text = (
         f"<b>Job Details</b>\n\n"
         f"From {first_link} to {last_link} in {dest_str}\n\n"
-        f"Status: <b>{esc(status_label)}</b>\n"
-        f"Mode: <b>{esc(mode_label)}</b>\n"
+        f"Sender: <b>{sender_label}</b>\n"
+        f"Status: <b>{esc(status_label)}</b>"
+        f"{mode_line}"
+        f"{eta_line}\n"
         f"Progress: <code>{done_chunks}/{total_chunks}</code> chunks\n"
         f"Created by: <b>{esc(creator_label)}</b>"
     )

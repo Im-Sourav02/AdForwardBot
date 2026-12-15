@@ -35,6 +35,26 @@ def format_duration(seconds: float) -> str:
     return f"{secs}s"
 
 
+def estimate_job_eta_seconds(
+    *,
+    msg_count: int,
+    dest_count: int,
+    sender: str,
+    config: Config,
+    worker_count: int = 1,
+) -> float:
+    """Compute estimated forwarding time from (message count x destinations) / send rate."""
+    total_copies = max(1, int(msg_count)) * max(1, int(dest_count))
+    if sender == "userbot":
+        interval = max(1.0, float(config.userbot_send_interval))
+        return float(total_copies) * interval
+    chunk_sz = max(1, config.effective_worker_chunk_size)
+    cooldown = max(1.0, float(config.effective_worker_cooldown))
+    bots_n = max(1, int(worker_count))
+    send_rate = bots_n * (chunk_sz / cooldown)
+    return float(total_copies) / max(1e-6, send_rate)
+
+
 class ForwarderService:
     """Starts, resumes, monitors, and completes forwarding jobs."""
 
@@ -123,18 +143,29 @@ class ForwarderService:
     @staticmethod
     def build_started_message(job: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
         """Build the 'Forward Job Started' text and [Cancel] (DANGER) markup."""
+        sender = str(job.get("sender") or "bots")
+        sender_label = "Userbot" if sender == "userbot" else "Bots"
+        eta_val = job.get("eta_seconds")
+        eta_line = f"\nEstimated time: <code>~{esc(format_duration(float(eta_val)))}</code>" if eta_val is not None else ""
+        mode_line = (
+            ""
+            if sender == "userbot"
+            else f"\nMode: <b>{esc(str(job.get('mode', 'fast')).title())}</b>"
+        )
         fallback_note = ""
-        if job.get("is_restricted"):
+        if job.get("is_restricted") and sender != "userbot":
             fallback_note = "\nRestricted source: running sequentially via user session."
-        elif job.get("use_user_reader"):
+        elif job.get("use_user_reader") and sender != "userbot":
             fallback_note = "\nNote: workers cannot read private source; running via user session."
         text = (
             f"<b>Forward Job Started</b>\n\n"
             f"Job ID: <code>{job['job_id']}</code>\n"
+            f"Sender: <b>{sender_label}</b>\n"
             f"Source: <b>{esc(job.get('source_title') or job['source'])}</b>\n"
             f"Range: <code>{job['first_id']}</code> - <code>{job['last_id']}</code>\n"
-            f"Chunks: <code>{job['total_chunks']}</code>\n"
-            f"Mode: <b>{esc(str(job.get('mode', 'fast')).title())}</b>"
+            f"Chunks: <code>{job['total_chunks']}</code>"
+            f"{mode_line}"
+            f"{eta_line}"
             f"{fallback_note}"
         )
         markup = InlineKeyboardMarkup(
@@ -156,6 +187,7 @@ class ForwarderService:
         is_restricted: bool,
         use_user_reader: bool,
         completion_chat_id: int,
+        sender: str = "bots",
     ) -> tuple[dict[str, Any], bool]:
         """Start immediately if no job is running; otherwise add to Mongo queue.
 
@@ -166,6 +198,15 @@ class ForwarderService:
             has_active_task = any(not t.done() for t in self._active_tasks.values())
             should_queue = running is not None or has_active_task
             settings = await self.db.get_settings()
+            chunk_sz = 1 if (sender == "userbot" or is_restricted) else self.config.effective_worker_chunk_size
+            enabled_bots = await self.db.list_bots(enabled_only=True)
+            eta_seconds = estimate_job_eta_seconds(
+                msg_count=abs(last_id - first_id) + 1,
+                dest_count=len(destinations),
+                sender=sender,
+                config=self.config,
+                worker_count=max(1, len(enabled_bots)),
+            )
             job = await self.db.create_job_with_chunks(
                 owner_id=owner_id,
                 source=source,
@@ -178,10 +219,12 @@ class ForwarderService:
                 caption=settings.get("caption"),
                 auto_pin=bool(settings.get("auto_pin", False)),
                 is_restricted=is_restricted,
-                chunk_size=self.config.chunk_size,
+                chunk_size=chunk_sz,
                 completion_chat_id=completion_chat_id,
                 use_user_reader=use_user_reader,
                 status="queued" if should_queue else "running",
+                sender=sender,
+                eta_seconds=eta_seconds,
             )
             if not should_queue:
                 await self.launch_job(job["job_id"])
@@ -478,6 +521,8 @@ class ForwarderService:
 
     async def _run_and_notify(self, job_id: str) -> None:
         try:
+            settings = await self.db.get_settings()
+            await self.db.set_job_auto_pin(job_id, bool(settings.get("auto_pin", False)))
             finished_job = await self.engine.run_job(job_id)
             if finished_job is None:
                 return
@@ -538,6 +583,9 @@ class ForwarderService:
         chunks = await self.db.get_job_chunks(job_id)
         total_sent = 0
         total_failed = 0
+        total_pin_ok = 0
+        total_pin_failed = 0
+        first_pin_error: str | None = None
         has_failures = False
 
         for ch in chunks:
@@ -552,6 +600,10 @@ class ForwarderService:
 
             for s in ch.get("sent") or []:
                 total_sent += len(s.get("msg_ids") or [])
+            total_pin_ok += int(ch.get("pin_ok") or 0)
+            total_pin_failed += int(ch.get("pin_failed") or 0)
+            if ch.get("pin_error") and not first_pin_error:
+                first_pin_error = str(ch["pin_error"])
 
         dest_docs = await self.db.get_channels_by_ids(list(job.get("destinations") or []))
         dest_titles = [d.get("title") or str(d["channel_id"]) for d in dest_docs]
@@ -576,6 +628,9 @@ class ForwarderService:
             total_failed=total_failed,
             elapsed_text=format_duration(elapsed),
             has_failures=has_failures,
+            pin_ok=total_pin_ok,
+            pin_failed=total_pin_failed,
+            pin_error=first_pin_error,
         )
         chat_id = int(job.get("completion_chat_id") or job["owner_id"])
         sent_msg = await send_ui(self.manager_client, chat_id, text, reply_markup=markup)

@@ -34,8 +34,12 @@ def format_chunk_log_line(
     dest_id: int | None = None,
     source_id: int | None = None,
     show_source_id: bool = False,
+    sender: str | None = None,
+    pin_ok: int = 0,
+    pin_failed: int = 0,
+    pin_error: str | None = None,
 ) -> str:
-    """Build the standardized per-chunk log line with tap-to-copy monospace chat IDs."""
+    """Build the standardized per-chunk log line with sender, tap-to-copy chat IDs, and pin stats."""
     bot_part = esc(bot_name)
     src_part = esc(source_name)
     if show_source_id and source_id is not None:
@@ -53,7 +57,15 @@ def format_chunk_log_line(
     base = f"{bot_part} - Forwarded from {src_part} - {status_part} in {dest_part}"
     if account_names:
         accs = ", ".join(esc(a) for a in account_names)
-        return f"{base} in {accs} (user accounts)"
+        base = f"{base} in {accs} (user accounts)"
+    if pin_ok > 0 or pin_failed > 0:
+        pin_part = f" | Pinned {pin_ok}, failed {pin_failed}"
+        if pin_failed > 0 and pin_error:
+            pin_part += f" ({esc(redact_secrets(pin_error))})"
+        base = f"{base}{pin_part}"
+    if sender:
+        sender_label = "Userbot" if sender == "userbot" else "Bots"
+        return f"[{sender_label}] {base}"
     return base
 
 
