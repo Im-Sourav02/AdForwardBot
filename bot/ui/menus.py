@@ -70,10 +70,14 @@ def channels_menu(
         f"Saved channels: <code>{total_count}</code>\n\n"
         "Tap a channel to inspect or disconnect it."
     )
-    rows = [
-        [btn(_truncate_label(ch.get("title") or str(ch["channel_id"])), f"ch:v:{ch['channel_id']}")]
-        for ch in channels
-    ]
+    rows = []
+    for ch in channels:
+        raw_title = str(ch.get("title") or ch["channel_id"])
+        if ch.get("approve_only"):
+            label = f"{_truncate_label(raw_title, 20)} [approve-only]"
+        else:
+            label = _truncate_label(raw_title)
+        rows.append([btn(label, f"ch:v:{ch['channel_id']}")])
 
     prev_page = max(0, page - 1)
     next_page = min(total_pages - 1, page + 1)
@@ -98,10 +102,12 @@ def channel_detail_menu(channel: dict[str, Any]) -> tuple[str, InlineKeyboardMar
     cid = channel["channel_id"]
     title = esc(channel.get("title") or str(cid))
     clones = channel.get("clones") or {}
+    ao_label = "Yes" if channel.get("approve_only") else "No"
     text = (
         f"<b>Destination Channel</b>\n\n"
         f"Name: <b>{title}</b>\n"
         f"ID: <code>{cid}</code>\n"
+        f"Approve-only: <b>{ao_label}</b>\n"
         f"Backup clones: <code>{len(clones)}</code>"
     )
     markup = InlineKeyboardMarkup(
@@ -249,7 +255,10 @@ def settings_keyboard(settings: dict[str, Any]) -> InlineKeyboardMarkup:
                 btn("Queue", "q_list:0"),
                 btn("Setup", "set_setup", style=ButtonStyle.PRIMARY),
             ],
-            [btn("Config Workers", "set_cfgw", style=ButtonStyle.PRIMARY)],
+            [
+                btn("Config Workers", "set_cfgw", style=ButtonStyle.PRIMARY),
+                btn("Approve Only", "ao_start", style=ButtonStyle.PRIMARY),
+            ],
             [btn("Back", "m:home")],
         ]
     )
@@ -1148,3 +1157,54 @@ def delete_range_confirm_menu(
 def delete_progress_cancel_markup() -> InlineKeyboardMarkup:
     """Return [Cancel] (DANGER) markup for standalone delete progress messages."""
     return InlineKeyboardMarkup([[btn("Cancel", "del_cancel", style=ButtonStyle.DANGER)]])
+
+
+# ------------------------------------------------------------------
+# Approve-Only Joining Menus (Settings > Approve Only / /approveonly)
+# ------------------------------------------------------------------
+def approve_only_need_setup_menu() -> tuple[str, InlineKeyboardMarkup]:
+    """Build missing-owner-session prompt for Approve Only."""
+    text = "Run Setup first"
+    markup = InlineKeyboardMarkup([[btn("Home", "m:home")]])
+    return text, markup
+
+
+def approve_only_confirm_keyboard(apply_to_invites: bool) -> InlineKeyboardMarkup:
+    """Build the Approve-Only confirmation keyboard (reused on in-place toggle flip)."""
+    toggle_label = f"Apply to existing invite links: {'ON' if apply_to_invites else 'OFF'}"
+    return InlineKeyboardMarkup(
+        [
+            [toggle_btn(toggle_label, apply_to_invites, "ao_links_toggle")],
+            [
+                btn("Confirm", "ao_confirm", style=ButtonStyle.SUCCESS),
+                btn("Cancel", "ao_cancel", style=ButtonStyle.DANGER),
+            ],
+        ]
+    )
+
+
+def approve_only_confirm_menu(
+    channels: list[dict[str, Any]],
+    *,
+    apply_to_invites: bool = True,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the confirmation screen listing saved destinations and toggle controls."""
+    lines = ["<b>Enable Approve-Only Joining</b>\n"]
+    lines.append(
+        f"Target destination channels (<code>{len(channels)}</code>):"
+    )
+    for idx, ch in enumerate(channels[:25], start=1):
+        title = esc(str(ch.get("title") or ch["channel_id"]))
+        lines.append(f"{idx}. <b>{title}</b> (<code>{ch['channel_id']}</code>)")
+    if len(channels) > 25:
+        lines.append(f"... and <code>{len(channels) - 25}</code> more channel(s).")
+
+    lines.append(
+        "\nLinks that have a usage limit will have the limit removed, because Telegram does "
+        "not allow a usage limit together with approval."
+    )
+    lines.append(
+        "\nNote: Links created later by admins do not require approval unless they enable it "
+        "themselves, so run /approveonly again after creating new links."
+    )
+    return "\n".join(lines), approve_only_confirm_keyboard(apply_to_invites)

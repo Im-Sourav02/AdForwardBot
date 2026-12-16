@@ -12,6 +12,7 @@ from bot.config import Config
 from bot.db import Database
 from bot.handlers.accounts import register_account_handlers
 from bot.handlers.admins import register_admin_handlers
+from bot.handlers.approve_only import register_approve_only_handlers
 from bot.handlers.channels import register_channel_handlers
 from bot.handlers.config_workers import register_config_workers_handlers
 from bot.handlers.delete import register_delete_handlers
@@ -61,6 +62,7 @@ async def run_bot() -> None:
     register_setup_handlers(manager, ctx)
     register_userbot_handlers(manager, ctx)
     register_config_workers_handlers(manager, ctx)
+    register_approve_only_handlers(manager, ctx)
     register_queue_handlers(manager, ctx)
     register_forward_handlers(manager, ctx)
     register_delete_handlers(manager, ctx)

@@ -436,6 +436,18 @@ class Database:
             lambda: self.channels.update_one({"channel_id": int(dest_channel_id)}, op),
         )
 
+    async def mark_channel_approve_only(self, channel_id: int, enabled: bool = True) -> None:
+        """Persist channels.approve_only and approve_only_at timestamp for a destination channel."""
+        update: dict[str, Any] = (
+            {"$set": {"approve_only": True, "approve_only_at": utcnow()}}
+            if enabled
+            else {"$set": {"approve_only": False, "approve_only_at": None}}
+        )
+        await self._retry(
+            "mark_channel_approve_only",
+            lambda: self.channels.update_one({"channel_id": int(channel_id)}, update),
+        )
+
     async def delete_channel(self, channel_id: int) -> None:
         """Disconnect a destination channel from MongoDB and pending clone queues."""
         cid = int(channel_id)

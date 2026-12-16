@@ -12,6 +12,7 @@ from pyrogram import Client
 from bot.config import Config
 from bot.db import Database
 from bot.security import SecretCipher
+from bot.services.approve_only import ApproveOnlyService
 from bot.services.backup import BackupService
 from bot.services.clients import UserSessionPool, WorkerPool
 from bot.services.deletion import DeletionService
@@ -45,6 +46,7 @@ class AppContext:
     forwarder: ForwarderService
     deletion: DeletionService
     standalone_delete: StandaloneDeleteService
+    approve_only: ApproveOnlyService
     _status_watchers: dict[int, asyncio.Task[None]] = field(default_factory=dict)
     _active_promotions: int = 0
 
@@ -132,6 +134,11 @@ class AppContext:
             user_sessions=user_sessions,
             logger_service=logger_service,
         )
+        approve_only = ApproveOnlyService(
+            db=db,
+            user_sessions=user_sessions,
+            logger_service=logger_service,
+        )
         return cls(
             config=config,
             db=db,
@@ -149,4 +156,5 @@ class AppContext:
             forwarder=forwarder,
             deletion=deletion,
             standalone_delete=standalone_delete,
+            approve_only=approve_only,
         )
