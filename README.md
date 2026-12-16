@@ -94,8 +94,13 @@ python -m bot.main
     - `[Channel Mode]` (PRIMARY) — toggles `Approve new members: ON/OFF` for that clone using **only that backup account's session** (disabling asks `"Sure?"`).
     - `[Remove]` (DANGER, asks `"Sure?"`) — removes mapping without deleting the Telegram channel.
 21. **Rotating Redacted Logs & `/logs` Command (Change 5)**: All logs pass through `SecretRedactionFilter` (masking tokens, sessions, phones, codes, passwords) before writing to `logs/bot.log` (`LOG_FILE_PATH`, rotating `LOG_MAX_BYTES=5242880` × `LOG_BACKUP_COUNT=3` on Docker volume `bot_logs`). Owner-only `/logs`, `/logs <n>` (max 2000), and `/logs errors` send `<pre>` text if ≤4096 chars or a `.txt` document.
+22. **Reuse Same-Name Channels Before Creating Clones**:
+    - Before creating any clone channel for a backup account (on account login or new destination addition), the account's own session scans all dialogs across folders `0` (main) and `1` (archived) once per run (`FloodWait`-safe) and builds an exact title index (`title -> [{id, kind, role, admin rights, members_count}]`).
+    - **Strict Matching**: Requires exact case-sensitive `C.title == M.title` (no trimming/normalization/fuzzy match), matching `broadcast` vs `megagroup` kind, excluding `M` itself, all saved destinations, and all existing `clone_links`, plus creator or admin with `add_admins` rights (candidates failing only rights are logged in the final report).
+    - **Decision & Emptiness Policy**: `0` matches create a new clone (`origin="created"`); `1` match checks real non-service messages (`0` messages -> auto catch-up; non-empty -> asks `[Level it up]`, `[Skip Leveling]`, `[Create new instead]` unless `CONNECT_NONEMPTY_DEFAULT=level|skip` overrides); `>1` matches set `state="awaiting_choice"` and DM admins with candidate buttons + `[Create new instead]` while remaining clones continue processing. Connecting skips channel creation completely, so it also succeeds when an account is restricted from creating new channels. Clone details display `Origin: Connected (existing)` or `Origin: Created`, and log lines record each connect/create decision and run summary.
 
 ### Tunable Environment Constants
+- `CONNECT_NONEMPTY_DEFAULT=ask` (`ask` | `level` | `skip`)
 - `LANE_START_RATE=0.7`, `LANE_MAX_RATE_CHANNEL=1.0`, `LANE_MAX_RATE_GROUP=0.33`, `LANE_MIN_RATE=0.2`, `LANE_GLOBAL_RATE=25.0`, `LANE_MAX_BOTS=2`
 - `USERBOT_PLAIN_INTERVAL=10`, `USERBOT_RESTRICTED_PER_MIN=10`
 - `PIN_RATE_LIMIT_SECONDS=6.0`, `PIN_COALESCE=true`, `DELETE_RATE_LIMIT_SECONDS=3.0`

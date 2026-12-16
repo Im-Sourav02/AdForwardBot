@@ -17,6 +17,7 @@ from bot.handlers.admins import register_admin_handlers
 from bot.handlers.approve_only import register_approve_only_handlers
 from bot.handlers.channels import register_channel_handlers
 from bot.handlers.clone_channels import register_clone_channel_handlers
+from bot.handlers.clone_connect import register_clone_connect_handlers
 from bot.handlers.config_workers import register_config_workers_handlers
 from bot.handlers.delete import register_delete_handlers
 from bot.handlers.forward import register_forward_handlers
@@ -97,6 +98,7 @@ async def run_bot() -> None:
     register_channel_handlers(manager, ctx)
     register_account_handlers(manager, ctx)
     register_clone_channel_handlers(manager, ctx)
+    register_clone_connect_handlers(manager, ctx)
     register_settings_handlers(manager, ctx)
     register_admin_handlers(manager, ctx)
     register_setup_handlers(manager, ctx)

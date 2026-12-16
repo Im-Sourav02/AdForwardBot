@@ -81,6 +81,7 @@ class Config:
     channel_create_interval: float | None = None
     channel_create_max_attempts: int = 5
     promote_interval: float = 3.0
+    connect_nonempty_default: str = "ask"
     lane_start_rate: float = 0.7
     lane_max_rate_channel: float = 1.0
     lane_max_rate_group: float = 0.33
@@ -170,6 +171,11 @@ class Config:
             if os.getenv("CHUNK_LEASE_SECONDS", "").strip()
             else _int_env("WORKER_LEASE_SECONDS", 300)
         )
+        nonempty_default = os.getenv("CONNECT_NONEMPTY_DEFAULT", "ask").strip().lower() or "ask"
+        if nonempty_default not in ("ask", "level", "skip"):
+            raise ValueError(
+                f"CONNECT_NONEMPTY_DEFAULT must be one of ask, level, skip (got {nonempty_default!r})"
+            )
 
         return cls(
             bot_token=_require_env("BOT_TOKEN"),
@@ -195,6 +201,7 @@ class Config:
             channel_create_interval=max(0.0, create_int),
             channel_create_max_attempts=max(1, _int_env("CHANNEL_CREATE_MAX_ATTEMPTS", 5)),
             promote_interval=max(0.0, _float_env("PROMOTE_INTERVAL", 3.0)),
+            connect_nonempty_default=nonempty_default,
             lane_start_rate=max(0.1, _float_env("LANE_START_RATE", 0.7)),
             lane_max_rate_channel=max(0.2, _float_env("LANE_MAX_RATE_CHANNEL", 1.0)),
             lane_max_rate_group=max(0.2, _float_env("LANE_MAX_RATE_GROUP", 0.33)),

@@ -108,7 +108,14 @@ async def _build_account_status_view(
         now_parts.append("Paused")
     else:
         cq_now = (cq_task.get("now_text") or "") if cq_task else ""
-        if cq_now.startswith("Waiting:"):
+        if cq_now.startswith(
+            (
+                "Waiting",
+                "Searching for existing channel:",
+                "Connected existing:",
+                "Creating:",
+            )
+        ):
             now_parts.append(cq_now)
         elif cq_state == "running" or (done_c < total_c and runtime_task is not None):
             cur_ch = (cq_task.get("current_channel") or "") if cq_task else ""

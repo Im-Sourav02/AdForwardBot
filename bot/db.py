@@ -179,7 +179,15 @@ class Database:
             [("job_id", ASCENDING), ("lane_id", ASCENDING), ("status", ASCENDING), ("from_id", ASCENDING)]
         )
         await self.clone_links.create_index([("account_id", ASCENDING)])
-        await self.clone_links.create_index([("clone_channel_id", ASCENDING)], unique=True)
+        await self.clone_links.create_index([("clone_job", ASCENDING)])
+        try:
+            cl_idx = await self.clone_links.index_information()
+            existing_cid_idx = cl_idx.get("clone_channel_id_1")
+            if existing_cid_idx and not existing_cid_idx.get("sparse"):
+                await self.clone_links.drop_index("clone_channel_id_1")
+        except Exception:
+            pass
+        await self.clone_links.create_index([("clone_channel_id", ASCENDING)], unique=True, sparse=True)
         await self.chat_rates.create_index([("chat_id", ASCENDING)], unique=True)
         await self.sent_log.create_index(
             [("job_id", ASCENDING), ("dest_id", ASCENDING), ("source_msg_id", ASCENDING)],
@@ -192,6 +200,7 @@ class Database:
         )
         await self.logs.create_index([("job_id", ASCENDING), ("ts", ASCENDING)])
         await self.channel_queue.create_index([("status", ASCENDING), ("created_at", ASCENDING)])
+        await self.channel_queue.create_index([("clone_job", ASCENDING)])
         await self.account_tasks.create_index(
             [("account_id", ASCENDING), ("type", ASCENDING)],
             unique=True,
@@ -463,8 +472,9 @@ class Database:
         await self.channels.delete_one({"channel_id": cid})
         await self.bots.update_many({}, {"$pull": {"admin_in": cid}})
         await self.channel_queue.delete_many(
-            {"dest_channel_id": cid, "status": {"$in": ["pending", "failed"]}}
+            {"dest_channel_id": cid, "status": {"$in": ["pending", "awaiting_choice", "failed"]}}
         )
+        await self.clone_links.delete_many({"main_channel_id": cid, "state": "awaiting_choice"})
         await self.lane_chunks.delete_many(
             {"lane_group": "clone", "main_channel_id": cid, "status": "pending"}
         )
@@ -733,6 +743,16 @@ class Database:
                 {"user_id": int(user_id)},
                 {"$set": {"paused": bool(paused), "updated_at": utcnow()}},
                 return_document=ReturnDocument.AFTER,
+            ),
+        )
+
+    async def set_account_create_restricted(self, user_id: int, restricted: bool) -> None:
+        """Record whether Telegram restricted channel creation on this backup account."""
+        await self._retry(
+            "set_account_create_restricted",
+            lambda: self.accounts.update_one(
+                {"user_id": int(user_id)},
+                {"$set": {"create_restricted": bool(restricted), "updated_at": utcnow()}},
             ),
         )
 
@@ -1949,7 +1969,7 @@ class Database:
     # Channel Creation Queue
     # ------------------------------------------------------------------
     async def enqueue_channel_creations(self, items: list[dict[str, Any]]) -> int:
-        """Enqueue clone channel creation requests if not already pending/creating/done."""
+        """Enqueue clone channel creation requests if not already pending/creating/awaiting_choice/done."""
         inserted = 0
         now = utcnow()
         for item in items:
@@ -1959,7 +1979,7 @@ class Database:
                 {
                     "account_id": account_id,
                     "dest_channel_id": dest_channel_id,
-                    "status": {"$in": ["pending", "creating", "done"]},
+                    "status": {"$in": ["pending", "creating", "awaiting_choice", "done"]},
                 },
                 {"_id": 1},
             )
@@ -1967,10 +1987,17 @@ class Database:
                 continue
             await self.channel_queue.insert_one(
                 {
+                    "clone_job": str(item.get("clone_job") or uuid4().hex[:10]),
                     "channel_title": item["channel_title"],
+                    "channel_type": str(item.get("channel_type") or "channel"),
                     "account_id": account_id,
                     "dest_channel_id": dest_channel_id,
                     "status": "pending",
+                    "decision": None,
+                    "candidates": [],
+                    "pending_candidate_id": None,
+                    "pending_msg_count": 0,
+                    "note": None,
                     "attempts": 0,
                     "next_retry_at": None,
                     "created_channel_id": None,
@@ -2342,8 +2369,15 @@ class Database:
             "error_reason": error_reason,
         }
 
-    async def mark_channel_queue_done(self, item_id: Any, created_channel_id: int) -> None:
-        """Mark a channel creation task as done."""
+    async def mark_channel_queue_done(
+        self,
+        item_id: Any,
+        created_channel_id: int,
+        *,
+        decision: str = "created",
+        note: str | None = None,
+    ) -> None:
+        """Mark a clone channel queue item as done (either 'created' or 'connected')."""
         await self._retry(
             "mark_channel_queue_done",
             lambda: self.channel_queue.update_one(
@@ -2351,13 +2385,97 @@ class Database:
                 {
                     "$set": {
                         "status": "done",
+                        "decision": decision,
                         "created_channel_id": int(created_channel_id),
+                        "candidates": [],
+                        "pending_candidate_id": None,
+                        "pending_msg_count": 0,
+                        "note": note,
                         "error": None,
                         "updated_at": utcnow(),
                     }
                 },
             ),
         )
+
+    async def mark_channel_queue_awaiting_choice(
+        self,
+        item_id: Any,
+        *,
+        clone_job: str,
+        account_id: int,
+        dest_channel_id: int,
+        main_title: str,
+        candidates: list[dict[str, Any]] | None = None,
+        pending_candidate_id: int | None = None,
+        pending_msg_count: int = 0,
+        note: str | None = None,
+    ) -> None:
+        """Put a clone job into awaiting_choice in both channel_queue and clone_links."""
+        now = utcnow()
+        await self._retry(
+            "mark_cq_awaiting_choice",
+            lambda: self.channel_queue.update_one(
+                {"_id": item_id},
+                {
+                    "$set": {
+                        "clone_job": clone_job,
+                        "status": "awaiting_choice",
+                        "candidates": list(candidates or []),
+                        "pending_candidate_id": int(pending_candidate_id) if pending_candidate_id is not None else None,
+                        "pending_msg_count": int(pending_msg_count),
+                        "note": note,
+                        "error": None,
+                        "updated_at": now,
+                    }
+                },
+            ),
+        )
+        await self.upsert_awaiting_clone_link(
+            account_id=account_id,
+            main_channel_id=dest_channel_id,
+            main_title=main_title,
+            clone_job=clone_job,
+            candidates=candidates,
+            pending_candidate_id=pending_candidate_id,
+            pending_msg_count=pending_msg_count,
+        )
+
+    async def get_channel_queue_by_clone_job(self, clone_job: str) -> dict[str, Any] | None:
+        """Fetch a channel_queue item by its short clone_job identifier."""
+        return await self._retry(
+            "get_cq_by_clone_job",
+            lambda: self.channel_queue.find_one({"clone_job": str(clone_job)}),
+        )
+
+    async def count_account_channel_queue_breakdown(self, account_id: int) -> dict[str, Any]:
+        """Return summary counters (total, connected, created, failed_or_waiting, notes) for an account."""
+        aid = int(account_id)
+        docs = await self._retry(
+            "cq_breakdown",
+            lambda: self.channel_queue.find({"account_id": aid}).to_list(length=None),
+        )
+        total = len(docs)
+        connected = sum(1 for d in docs if d.get("status") == "done" and d.get("decision") == "connected")
+        created = sum(1 for d in docs if d.get("status") == "done" and d.get("decision") != "connected")
+        failed_or_waiting = sum(1 for d in docs if d.get("status") in ("failed", "awaiting_choice"))
+        pending = sum(1 for d in docs if d.get("status") in ("pending", "creating"))
+        notes: list[str] = []
+        for d in docs:
+            if d.get("note"):
+                notes.append(str(d["note"]))
+            elif d.get("status") == "failed" and d.get("error"):
+                notes.append(f"{d.get('channel_title')}: {d['error']}")
+            elif d.get("status") == "awaiting_choice":
+                notes.append(f"{d.get('channel_title')}: waiting for admin choice")
+        return {
+            "total": total,
+            "connected": connected,
+            "created": created,
+            "failed_or_waiting": failed_or_waiting,
+            "pending": pending,
+            "notes": notes,
+        }
 
     async def reschedule_channel_queue_item(
         self,
@@ -2785,28 +2903,96 @@ class Database:
         state: str = "creating",
         cursor_main_id: int = 0,
         head_main_id: int = 0,
+        origin: str = "created",
+        clone_job: str | None = None,
     ) -> dict[str, Any]:
         """Insert or update a clone_links record keyed by clone_channel_id."""
         now = utcnow()
         cid = int(clone_channel_id)
+        aid = int(account_id)
+        mid = int(main_channel_id)
+        # Clear any placeholder awaiting_choice row for the same (account, main) or clone_job
+        await self._retry(
+            "clear_awaiting_placeholder",
+            lambda: self.clone_links.delete_many(
+                {
+                    "account_id": aid,
+                    "main_channel_id": mid,
+                    "state": "awaiting_choice",
+                    "clone_channel_id": None,
+                }
+            ),
+        )
+        set_doc: dict[str, Any] = {
+            "account_id": aid,
+            "main_channel_id": mid,
+            "main_title": main_title,
+            "clone_title": clone_title,
+            "state": state,
+            "origin": origin,
+            "cursor_main_id": int(cursor_main_id),
+            "head_main_id": int(head_main_id),
+            "total": int(head_main_id),
+            "updated_at": now,
+        }
+        if clone_job is not None:
+            set_doc["clone_job"] = clone_job
         return await self._retry(
             "upsert_clone_link",
             lambda: self.clone_links.find_one_and_update(
                 {"clone_channel_id": cid},
                 {
+                    "$set": set_doc,
+                    "$setOnInsert": {
+                        "clone_channel_id": cid,
+                        "copied": 0,
+                        "error_reason": None,
+                        "approve_only": False,
+                        "created_at": now,
+                    },
+                },
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+
+    async def upsert_awaiting_clone_link(
+        self,
+        *,
+        account_id: int,
+        main_channel_id: int,
+        main_title: str,
+        clone_job: str,
+        candidates: list[dict[str, Any]] | None = None,
+        pending_candidate_id: int | None = None,
+        pending_msg_count: int = 0,
+    ) -> dict[str, Any]:
+        """Store an awaiting_choice state row in clone_links without assigning clone_channel_id yet."""
+        now = utcnow()
+        aid = int(account_id)
+        mid = int(main_channel_id)
+        return await self._retry(
+            "upsert_awaiting_clone_link",
+            lambda: self.clone_links.find_one_and_update(
+                {"account_id": aid, "main_channel_id": mid, "clone_job": str(clone_job)},
+                {
                     "$set": {
-                        "account_id": int(account_id),
-                        "main_channel_id": int(main_channel_id),
+                        "account_id": aid,
+                        "main_channel_id": mid,
                         "main_title": main_title,
-                        "clone_title": clone_title,
-                        "state": state,
-                        "cursor_main_id": int(cursor_main_id),
-                        "head_main_id": int(head_main_id),
-                        "total": int(head_main_id),
+                        "clone_title": main_title,
+                        "clone_job": str(clone_job),
+                        "state": "awaiting_choice",
+                        "origin": "connected",
+                        "candidates": list(candidates or []),
+                        "pending_candidate_id": int(pending_candidate_id) if pending_candidate_id is not None else None,
+                        "pending_msg_count": int(pending_msg_count),
+                        "cursor_main_id": 0,
+                        "head_main_id": 0,
+                        "total": 0,
                         "updated_at": now,
                     },
                     "$setOnInsert": {
-                        "clone_channel_id": cid,
                         "copied": 0,
                         "error_reason": None,
                         "approve_only": False,
@@ -2830,6 +3016,7 @@ class Database:
         account_id: int | None = None,
         *,
         states: list[str] | None = None,
+        require_channel_id: bool = False,
     ) -> list[dict[str, Any]]:
         """Return clone_links rows filtered optionally by account_id and/or state list."""
         query: dict[str, Any] = {}
@@ -2837,6 +3024,8 @@ class Database:
             query["account_id"] = int(account_id)
         if states is not None:
             query["state"] = {"$in": list(states)}
+        if require_channel_id:
+            query["clone_channel_id"] = {"$ne": None}
         return await self._retry(
             "list_clone_links",
             lambda: self.clone_links.find(query).sort("clone_title", ASCENDING).to_list(length=None),
@@ -2849,7 +3038,7 @@ class Database:
         page_size: int = 8,
     ) -> tuple[list[dict[str, Any]], int, int, int]:
         """Return (clones_on_page, clamped_page, total_pages, total_count) for account_id."""
-        all_docs = await self.list_clone_links(account_id=account_id)
+        all_docs = await self.list_clone_links(account_id=account_id, require_channel_id=True)
         total = len(all_docs)
         total_pages = max(1, (total + page_size - 1) // page_size)
         clamped = max(0, min(page, total_pages - 1))

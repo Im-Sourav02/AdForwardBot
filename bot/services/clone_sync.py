@@ -117,10 +117,19 @@ class CloneSyncService:
         main_title: str,
         clone_channel_id: int,
         clone_title: str,
+        origin: str = "created",
+        skip_level: bool = False,
+        clone_job: str | None = None,
     ) -> dict[str, Any]:
-        """Transition promoted clone to catching_up (if head > 0) or live, then queue catch-up work."""
+        """Transition promoted clone to catching_up (if head > 0 and not skip_level) or live."""
         head = await self.fetch_latest_main_id(int(main_channel_id))
-        state = "catching_up" if head > 0 else "live"
+        if skip_level or head <= 0:
+            state = "live"
+            cursor_val = head if skip_level else 0
+        else:
+            state = "catching_up"
+            cursor_val = 0
+
         link_doc = await self.db.upsert_clone_link(
             account_id=int(account_id),
             main_channel_id=int(main_channel_id),
@@ -128,10 +137,12 @@ class CloneSyncService:
             clone_channel_id=int(clone_channel_id),
             clone_title=clone_title,
             state=state,
-            cursor_main_id=0,
+            cursor_main_id=cursor_val,
             head_main_id=head,
+            origin=origin,
+            clone_job=clone_job,
         )
-        if head > 0:
+        if state == "catching_up" and head > 0:
             settings = await self.db.get_settings()
             await self.db.enqueue_clone_lane_chunks(
                 clone_channel_id=int(clone_channel_id),
@@ -296,6 +307,7 @@ class CloneSyncService:
 
         await self.db.set_channel_clone(mid, aid, cid)
         await self.db.cancel_clone_lane_chunks(cid)
+        keep_origin = str(lnk.get("origin") or "created")
 
         if level_up:
             await self.db._retry(
@@ -309,6 +321,7 @@ class CloneSyncService:
                 main_channel_id=mid,
                 main_title=main_title,
                 state=new_state,
+                origin=keep_origin,
                 cursor_main_id=cursor_val,
                 head_main_id=head,
                 total=head,

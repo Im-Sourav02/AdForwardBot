@@ -1289,8 +1289,11 @@ def clone_detail_menu(
         "paused": "Paused",
         "creating": "Creating",
         "promoting": "Promoting",
+        "awaiting_choice": "Waiting for your choice",
         "unlinked": "Unlinked",
     }
+    origin_val = str(clone.get("origin") or "created")
+    origin_label = "Connected (existing)" if origin_val == "connected" else "Created"
     if state == "error":
         reason = esc(clone.get("error_reason") or "Unknown error")
         state_line = f"Error: {reason}"
@@ -1319,6 +1322,7 @@ def clone_detail_menu(
     text = (
         f"<b>Clone Channel Status</b>\n\n"
         f"Clone: <b>{cname}</b> (<code>{cid}</code>)\n"
+        f"Origin: <b>{origin_label}</b>\n"
         f"{linked_line}\n"
         f"{level_line}"
         f"{fwd_line}\n"
@@ -1476,3 +1480,80 @@ def clone_remove_confirm_menu(clone: dict[str, Any]) -> tuple[str, InlineKeyboar
         ]
     )
     return text, markup
+
+
+# ------------------------------------------------------------------
+# Clone Connect / Reuse Same-Name Menus
+# ------------------------------------------------------------------
+def clone_candidates_choice_menu(
+    clone_job: str,
+    account_name: str,
+    main_title: str,
+    main_id: int,
+    candidates: list[dict[str, Any]],
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Prompt admins to choose one of multiple existing same-name channels or Create new instead."""
+    text = (
+        f"<b>Multiple Matching Channels Found</b>\n\n"
+        f"Account: <b>{esc(account_name)}</b>\n"
+        f"Destination: <b>{esc(main_title)}</b> (<code>{int(main_id)}</code>)\n\n"
+        f"Found <code>{len(candidates)}</code> existing channels with this exact title.\n"
+        "Select one to connect, or create a new channel instead:"
+    )
+    rows: list[list[InlineKeyboardButton]] = []
+    for c in candidates:
+        cid = int(c["id"])
+        raw_t = str(c.get("title") or cid)
+        short_t = raw_t if len(raw_t) <= 22 else (raw_t[:19] + "...")
+        role = str(c.get("role") or "admin")
+        members = int(c.get("members_count") or 0)
+        label = f"{short_t} | {cid} | {role} | {members}"
+        rows.append([btn(label, f"cn_pick:{clone_job}:{cid}")])
+    rows.append([btn("Create new instead", f"cn_new:{clone_job}", style=ButtonStyle.PRIMARY)])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def clone_nonempty_choice_menu(
+    clone_job: str,
+    title: str,
+    channel_id: int,
+    msg_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Ask how to level an existing non-empty channel before copying messages into it."""
+    text = (
+        f"<b>Existing Channel Has Messages</b>\n\n"
+        f"Found {esc(title)} (<code>{int(channel_id)}</code>) with about "
+        f"<code>{int(msg_count)}</code> messages. How should it be levelled?"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [btn("Level it up", f"cn_level:{clone_job}", style=ButtonStyle.PRIMARY)],
+            [btn("Skip Leveling", f"cn_skip:{clone_job}", style=ButtonStyle.SUCCESS)],
+            [btn("Create new instead", f"cn_new:{clone_job}")],
+        ]
+    )
+    return text, markup
+
+
+def clone_connect_failed_menu(
+    clone_job: str,
+    account_name: str,
+    title: str,
+    channel_id: int,
+    reason: str,
+    *,
+    can_create: bool,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Notify admins when connecting an existing channel failed (offer Create new only if allowed)."""
+    text = (
+        f"<b>Connect Existing Clone Failed</b>\n\n"
+        f"Account: <b>{esc(account_name)}</b>\n"
+        f"Channel: <b>{esc(title)}</b> (<code>{int(channel_id)}</code>)\n"
+        f"Reason: {esc(reason)}"
+    )
+    if can_create:
+        markup = InlineKeyboardMarkup(
+            [[btn("Create new instead", f"cn_new:{clone_job}", style=ButtonStyle.PRIMARY)]]
+        )
+        return text, markup
+    return text, None
