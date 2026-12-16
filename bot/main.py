@@ -19,7 +19,9 @@ from bot.handlers.forward import register_forward_handlers
 from bot.handlers.queue import register_queue_handlers
 from bot.handlers.settings import register_settings_handlers
 from bot.handlers.setup import register_setup_handlers
+from bot.handlers.standalone_delete import register_standalone_delete_handlers
 from bot.handlers.start import register_start_and_router_handlers
+from bot.handlers.userbots import register_userbot_handlers
 
 logging.basicConfig(
     level=logging.INFO,
@@ -57,10 +59,12 @@ async def run_bot() -> None:
     register_settings_handlers(manager, ctx)
     register_admin_handlers(manager, ctx)
     register_setup_handlers(manager, ctx)
+    register_userbot_handlers(manager, ctx)
     register_config_workers_handlers(manager, ctx)
     register_queue_handlers(manager, ctx)
     register_forward_handlers(manager, ctx)
     register_delete_handlers(manager, ctx)
+    register_standalone_delete_handlers(manager, ctx)
 
     await manager.start()
     log.info("Manager bot started.")

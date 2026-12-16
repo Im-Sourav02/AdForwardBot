@@ -44,6 +44,10 @@ class WorkerSourceAccessError(Exception):
     """Raised when worker bots cannot read a private source channel."""
 
 
+class ChunkLeaseLost(Exception):
+    """Raised when a worker's fenced lease ownership on a chunk was reclaimed."""
+
+
 @dataclass(slots=True)
 class DestCopyOutcome:
     """Outcome of copying one chunk to a single destination channel."""
@@ -347,10 +351,11 @@ class WorkerEngine:
                 if done_event.is_set() or abort_exc or job_state.status != "running":
                     return
 
+                lease_s = self.config.effective_chunk_lease_seconds
                 chunk = await self.db.claim_next_pending_chunk(
                     job_id,
                     bot_id,
-                    lease_seconds=self.config.worker_lease_seconds,
+                    lease_seconds=lease_s,
                 )
                 if chunk is None:
                     await self._sync_job_state(job_id, job_state)
@@ -367,6 +372,7 @@ class WorkerEngine:
 
                 job_state.pending = max(0, job_state.pending - 1)
                 job_state.in_progress += 1
+                chunk_range = f"{chunk.get('from_id')}-{chunk.get('to_id')}"
                 try:
                     sent_delta, failed_delta = await self._execute_chunk(
                         job=job,
@@ -392,8 +398,17 @@ class WorkerEngine:
                         failed_delta,
                         cd_next,
                     )
+                except ChunkLeaseLost as exc:
+                    log.warning("[chunk_lease_lost] job=%s worker=%s range=%s (%s)", job_id, bot_id, chunk_range, exc)
+                    await self._sync_job_state(job_id, job_state)
                 except (RestrictedSourceDetected, WorkerSourceAccessError) as exc:
-                    await self.db.release_chunk_to_pending(chunk["_id"])
+                    await self.db.release_chunk_to_pending(
+                        chunk["_id"],
+                        worker_id=bot_id,
+                        job_id=job_id,
+                        chunk_range=chunk_range,
+                        reason="fallback_switch",
+                    )
                     job_state.in_progress = max(0, job_state.in_progress - 1)
                     job_state.pending += 1
                     job_state.wake()
@@ -470,7 +485,8 @@ class WorkerEngine:
                         break
 
                 job_state.changed_event.clear()
-                wait_timeout = min(5.0, max(1.0, float(self.config.worker_lease_seconds) / 2.0))
+                lease_s = self.config.effective_chunk_lease_seconds
+                wait_timeout = min(5.0, max(1.0, float(lease_s) / 2.0))
                 try:
                     await asyncio.wait_for(job_state.changed_event.wait(), timeout=wait_timeout)
                 except asyncio.TimeoutError:
@@ -565,10 +581,11 @@ class WorkerEngine:
             if job_state.status != "running":
                 return
 
+            lease_s = self.config.effective_chunk_lease_seconds
             chunk = await self.db.claim_next_pending_chunk(
                 job_id,
                 bot_id,
-                lease_seconds=self.config.worker_lease_seconds,
+                lease_seconds=lease_s,
             )
             if chunk is None:
                 await self._sync_job_state(job_id, job_state)
@@ -584,6 +601,7 @@ class WorkerEngine:
             job_state.pending = max(0, job_state.pending - 1)
             job_state.in_progress += 1
             next_ptr = (turn_ptr + 1) % len(enabled)
+            chunk_range = f"{chunk.get('from_id')}-{chunk.get('to_id')}"
 
             try:
                 sent_delta, failed_delta = await asyncio.wait_for(
@@ -596,7 +614,7 @@ class WorkerEngine:
                         restricted=False,
                         pre_paced=True,
                     ),
-                    timeout=float(self.config.worker_lease_seconds),
+                    timeout=float(lease_s),
                 )
                 job_state.in_progress = max(0, job_state.in_progress - 1)
                 if sent_delta == 0 and failed_delta > 0:
@@ -608,8 +626,21 @@ class WorkerEngine:
                 await self.db.record_worker_result(job_id, bot_id, sent_delta, failed_delta, cd_next)
                 turn_ptr = next_ptr
                 await self.db.set_turn_ptr(job_id, turn_ptr)
+                await job_state.notify_turn()
+            except ChunkLeaseLost as exc:
+                log.warning("[chunk_lease_lost] ordered job=%s worker=%s range=%s (%s)", job_id, bot_id, chunk_range, exc)
+                await self._sync_job_state(job_id, job_state)
+                turn_ptr = next_ptr
+                await self.db.set_turn_ptr(job_id, turn_ptr)
+                await job_state.notify_turn()
             except (RestrictedSourceDetected, WorkerSourceAccessError):
-                await self.db.release_chunk_to_pending(chunk["_id"])
+                await self.db.release_chunk_to_pending(
+                    chunk["_id"],
+                    worker_id=bot_id,
+                    job_id=job_id,
+                    chunk_range=chunk_range,
+                    reason="fallback_switch",
+                )
                 job_state.in_progress = max(0, job_state.in_progress - 1)
                 job_state.pending += 1
                 raise
@@ -621,29 +652,45 @@ class WorkerEngine:
                 log.warning(
                     "Ordered worker %s timed out after %ss on chunk %s; skipping turn and releasing chunk",
                     bot_id,
-                    self.config.worker_lease_seconds,
-                    chunk.get("chunk_index"),
+                    lease_s,
+                    chunk_range,
                 )
-                await self.db.release_chunk_to_pending(chunk["_id"], error="Worker turn lease timeout")
+                await self.db.release_chunk_to_pending(
+                    chunk["_id"],
+                    error="Worker turn lease timeout",
+                    worker_id=bot_id,
+                    job_id=job_id,
+                    chunk_range=chunk_range,
+                    reason="turn_timeout",
+                )
                 job_state.in_progress = max(0, job_state.in_progress - 1)
                 job_state.pending += 1
                 turn_ptr = next_ptr
                 await self.db.set_turn_ptr(job_id, turn_ptr)
+                await job_state.notify_turn()
             except Exception as exc:
                 log.warning(
                     "Ordered worker %s crashed on chunk %s: %s; skipping turn",
                     bot_id,
-                    chunk.get("chunk_index"),
+                    chunk_range,
                     exc,
                 )
                 wait_s = extract_wait_seconds(exc)
                 if wait_s is not None:
                     self.set_bot_cooldown(bot_id, wait_s + 1)
-                await self.db.release_chunk_to_pending(chunk["_id"], error=format_rpc_error(exc))
+                await self.db.release_chunk_to_pending(
+                    chunk["_id"],
+                    error=format_rpc_error(exc),
+                    worker_id=bot_id,
+                    job_id=job_id,
+                    chunk_range=chunk_range,
+                    reason="worker_error",
+                )
                 job_state.in_progress = max(0, job_state.in_progress - 1)
                 job_state.pending += 1
                 turn_ptr = next_ptr
                 await self.db.set_turn_ptr(job_id, turn_ptr)
+                await job_state.notify_turn()
 
     # ------------------------------------------------------------------
     # RESTRICTED & USER-SESSION READER SEQUENTIAL EXECUTION
@@ -667,21 +714,37 @@ class WorkerEngine:
 
         user_client: Client | None = None
         if sender == "userbot":
-            user_client = self.user_sessions.get_main_session()
+            chosen_acc = job.get("account_id")
+            if chosen_acc is not None:
+                user_client = self.user_sessions.get_session(int(chosen_acc))
+            else:
+                user_client = self.user_sessions.get_owner_session() or self.user_sessions.get_primary_session()
+        else:
+            chosen_acc = job.get("account_id")
+            if chosen_acc is not None:
+                user_client = self.user_sessions.get_session(int(chosen_acc))
+            if user_client is None:
+                owner_sess = self.user_sessions.get_owner_session()
+                if owner_sess is not None:
+                    try:
+                        await resolve_channel_safely(owner_sess, source_id)
+                        user_client = owner_sess
+                    except Exception:
+                        pass
             if user_client is None:
                 found = await self.user_sessions.find_session_for_chat(source_id)
                 if found is not None:
                     user_client, _ = found
-        else:
-            found = await self.user_sessions.find_session_for_chat(source_id)
-            if found is not None:
-                user_client, _ = found
 
         if user_client is None:
             fail_msg = (
-                "Main user session not available. Run Setup first."
-                if sender == "userbot"
-                else "No logged-in user session has access to source channel"
+                "Chosen userbot account session is not available (logged out or offline)."
+                if sender == "userbot" and job.get("account_id") is not None
+                else (
+                    "Owner session not available. Run Setup first."
+                    if sender == "userbot"
+                    else "No logged-in user session has access to source channel"
+                )
             )
             await self._fail_remaining_chunks(job_id, fail_msg)
             return
@@ -692,16 +755,18 @@ class WorkerEngine:
             chat_id=source_id,
             bot_name="userbot" if sender == "userbot" else "user_session",
         )
-        actor_name = getattr(me, "first_name", None) or f"User {me.id}"
+        raw_name = job.get("account_name") or getattr(me, "first_name", None) or f"User {me.id}"
         actor_id = int(me.id)
+        actor_name = f"Userbot {raw_name}" if sender == "userbot" else raw_name
 
+        lease_s = max(self.config.effective_chunk_lease_seconds, 120)
         while True:
             if job_state.status != "running":
                 return
             chunk = await self.db.claim_next_pending_chunk(
                 job_id,
                 actor_id,
-                lease_seconds=max(self.config.worker_lease_seconds, 120),
+                lease_seconds=lease_s,
             )
             if chunk is None:
                 return
@@ -717,9 +782,18 @@ class WorkerEngine:
                     userbot_actor_id=actor_id if sender == "userbot" else None,
                     pre_paced=(sender == "userbot"),
                 )
+            except ChunkLeaseLost as exc:
+                log.warning("[chunk_lease_lost] sequential job=%s actor=%s (%s)", job_id, actor_id, exc)
+                continue
             except RestrictedSourceDetected:
                 await self.db.set_job_restricted(job_id, True)
-                await self.db.release_chunk_to_pending(chunk["_id"])
+                await self.db.release_chunk_to_pending(
+                    chunk["_id"],
+                    worker_id=actor_id,
+                    job_id=job_id,
+                    chunk_range=f"{chunk.get('from_id')}-{chunk.get('to_id')}",
+                    reason="restricted_switch",
+                )
                 restricted = True
                 continue
             except MongoUnreachableError:
@@ -754,9 +828,25 @@ class WorkerEngine:
         destinations: list[int] = [int(d) for d in (job.get("destinations") or [])]
         custom_caption: str | None = job.get("caption")
         auto_pin: bool = bool(job.get("auto_pin", False))
+        lease_owner_id: int | None = actor_bot_id if actor_bot_id is not None else chunk.get("worker_id")
+        lease_s = self.config.effective_chunk_lease_seconds
+
+        async def _heartbeat(extra_s: int = 0) -> None:
+            if lease_owner_id is not None:
+                ok = await self.db.renew_chunk_lease(
+                    chunk["_id"],
+                    int(lease_owner_id),
+                    lease_s + max(0, int(extra_s)),
+                )
+                if not ok:
+                    raise ChunkLeaseLost(
+                        f"Lease lost for worker={lease_owner_id} chunk={chunk.get('from_id')}-{chunk.get('to_id')}"
+                    )
+            else:
+                await self.db.refresh_chunk_lease(chunk["_id"], lease_s + max(0, int(extra_s)))
 
         async def _refresh_lease(sleep_s: int) -> None:
-            await self.db.refresh_chunk_lease(chunk["_id"], self.config.worker_lease_seconds + sleep_s)
+            await _heartbeat(sleep_s)
 
         try:
             fetched = await with_flood_wait(
@@ -771,6 +861,7 @@ class WorkerEngine:
                 raise WorkerSourceAccessError(format_rpc_error(exc)) from exc
             raise
 
+        await _heartbeat(0)
         msg_list = fetched if isinstance(fetched, list) else ([fetched] if fetched else [])
         valid_msgs = [
             m for m in msg_list
@@ -778,7 +869,15 @@ class WorkerEngine:
         ]
 
         if not valid_msgs:
-            await self.db.complete_chunk(chunk["_id"], sent=[], error=None, failed_msg_ids=[])
+            ok_done = await self.db.complete_chunk(
+                chunk["_id"],
+                sent=[],
+                error=None,
+                failed_msg_ids=[],
+                worker_id=lease_owner_id,
+            )
+            if not ok_done:
+                raise ChunkLeaseLost(f"Fenced complete_chunk failed on empty chunk {chunk.get('from_id')}-{chunk.get('to_id')}")
             return 0, 0
 
         if not restricted and any(getattr(m, "has_protected_content", False) for m in valid_msgs):
@@ -803,22 +902,47 @@ class WorkerEngine:
         for dest_id in destinations:
             if not pre_paced:
                 await self.dest_limiter.wait(dest_id)
+            await _heartbeat(0)
             dest_title = dest_title_map.get(dest_id, str(dest_id))
+
+            # Atomic sent_log idempotency reservation BEFORE copying each message
+            reserved_msgs: list[Any] = []
+            for m in valid_msgs:
+                if await self.db.reserve_sent_log(job_id, dest_id, int(m.id), worker_id=lease_owner_id):
+                    reserved_msgs.append(m)
+                else:
+                    log.info(
+                        "[sent_log_skip] job=%s dest=%s msg=%s already reserved/sent",
+                        job_id,
+                        dest_id,
+                        m.id,
+                    )
+
+            if not reserved_msgs:
+                sent_records.append({"dest_id": dest_id, "msg_ids": [], "clones": []})
+                continue
+
             outcome = await self._copy_to_destination(
+                job_id=job_id,
                 client=client,
                 source_id=source_id,
                 dest_id=dest_id,
                 dest_title=dest_title,
-                valid_msgs=valid_msgs,
+                valid_msgs=reserved_msgs,
                 custom_caption=custom_caption,
                 auto_pin=auto_pin,
                 restricted=restricted,
                 on_wait=_refresh_lease,
+                on_heartbeat=_heartbeat,
                 actor_name=actor_name,
                 userbot_actor_id=userbot_actor_id,
             )
 
             # Enqueue worker-based mirroring from destination into active backup clone channels
+            dest_text_flags = [
+                bool(getattr(m, "text", None) and not getattr(m, "media", None))
+                for m in reserved_msgs
+            ]
             if type(self.backup_service).mirror_to_clones.__qualname__ != "BackupService.mirror_to_clones":
                 mirror_results = await self.backup_service.mirror_to_clones(dest_id, outcome.sent_msg_ids)
                 mirrored_accounts = [mr.account_name for mr in mirror_results if mr.msg_ids]
@@ -833,7 +957,7 @@ class WorkerEngine:
                     dest_id=dest_id,
                     dest_title=dest_title,
                     sent_msg_ids=outcome.sent_msg_ids,
-                    text_flags=text_flags[: len(outcome.sent_msg_ids)],
+                    text_flags=dest_text_flags[: len(outcome.sent_msg_ids)],
                     chunk_id=chunk["_id"],
                     chunk_index=int(chunk.get("chunk_index", 0)),
                 )
@@ -865,7 +989,7 @@ class WorkerEngine:
                 source_id=source_id,
                 show_source_id=self.config.log_show_source_id,
                 success_count=outcome.success_count,
-                total_count=len(valid_msgs),
+                total_count=len(reserved_msgs),
                 failed_count=outcome.failed_count,
                 error_reason=outcome.error_reason,
                 account_names=mirrored_accounts,
@@ -877,7 +1001,7 @@ class WorkerEngine:
             await self.logger_service.log_chunk(job_id, chunk["_id"], log_line)
 
         mark_failed = total_success == 0 and total_failed > 0
-        await self.db.complete_chunk(
+        ok_done = await self.db.complete_chunk(
             chunk["_id"],
             sent=sent_records,
             error=first_err,
@@ -886,12 +1010,18 @@ class WorkerEngine:
             pin_ok=total_pin_ok,
             pin_failed=total_pin_failed,
             pin_error=first_pin_err,
+            worker_id=lease_owner_id,
         )
+        if not ok_done:
+            raise ChunkLeaseLost(
+                f"Fenced complete_chunk rejected for worker={lease_owner_id} range={chunk.get('from_id')}-{chunk.get('to_id')}"
+            )
         return total_success, total_failed
 
     async def _copy_to_destination(
         self,
         *,
+        job_id: str,
         client: Client,
         source_id: int,
         dest_id: int,
@@ -901,11 +1031,13 @@ class WorkerEngine:
         auto_pin: bool,
         restricted: bool,
         on_wait: Any,
+        on_heartbeat: Any,
         actor_name: str = "-",
         userbot_actor_id: int | None = None,
     ) -> DestCopyOutcome:
         if restricted:
             return await self._copy_restricted_to_dest(
+                job_id=job_id,
                 client=client,
                 dest_id=dest_id,
                 dest_title=dest_title,
@@ -913,6 +1045,7 @@ class WorkerEngine:
                 custom_caption=custom_caption,
                 auto_pin=auto_pin,
                 on_wait=on_wait,
+                on_heartbeat=on_heartbeat,
                 actor_name=actor_name,
                 userbot_actor_id=userbot_actor_id,
             )
@@ -933,6 +1066,7 @@ class WorkerEngine:
                     chat_id=dest_id,
                     bot_name=actor_name,
                 )
+                await on_heartbeat()
                 sent_list = copied if isinstance(copied, list) else ([copied] if copied else [])
                 sent_ids = [int(m.id) for m in sent_list if m is not None]
                 pin_ok = 0
@@ -959,6 +1093,7 @@ class WorkerEngine:
                             on_wait=on_wait,
                             actor_name=actor_name,
                         )
+                        await on_heartbeat()
                         if ok_p:
                             pin_ok += 1
                         else:
@@ -979,7 +1114,11 @@ class WorkerEngine:
                     pin_failed=pin_failed,
                     pin_error=pin_error,
                 )
+            except ChunkLeaseLost:
+                raise
             except errors.ChatForwardsRestricted as exc:
+                for vm in valid_msgs:
+                    await self.db.release_sent_log(job_id, dest_id, int(vm.id))
                 raise RestrictedSourceDetected(format_rpc_error(exc)) from exc
             except Exception as batch_exc:
                 log.debug(
@@ -989,6 +1128,7 @@ class WorkerEngine:
                 )
 
         return await self._copy_grouped_items(
+            job_id=job_id,
             client=client,
             dest_id=dest_id,
             dest_title=dest_title,
@@ -996,6 +1136,7 @@ class WorkerEngine:
             custom_caption=custom_caption,
             auto_pin=auto_pin,
             on_wait=on_wait,
+            on_heartbeat=on_heartbeat,
             actor_name=actor_name,
             userbot_actor_id=userbot_actor_id,
         )
@@ -1003,6 +1144,7 @@ class WorkerEngine:
     async def _copy_grouped_items(
         self,
         *,
+        job_id: str,
         client: Client,
         dest_id: int,
         dest_title: str,
@@ -1010,6 +1152,7 @@ class WorkerEngine:
         custom_caption: str | None,
         auto_pin: bool,
         on_wait: Any,
+        on_heartbeat: Any,
         actor_name: str = "-",
         userbot_actor_id: int | None = None,
     ) -> DestCopyOutcome:
@@ -1049,9 +1192,14 @@ class WorkerEngine:
                             chat_id=dest_id,
                             bot_name=actor_name,
                         )
+                        await on_heartbeat()
                         sent_ids.extend(int(x.id) for x in sent_album if x is not None)
                         continue
+                    except ChunkLeaseLost:
+                        raise
                     except errors.ChatForwardsRestricted as exc:
+                        for vm in grp:
+                            await self.db.release_sent_log(job_id, dest_id, int(vm.id))
                         raise RestrictedSourceDetected(format_rpc_error(exc)) from exc
                     except Exception:
                         pass
@@ -1080,6 +1228,7 @@ class WorkerEngine:
                             chat_id=dest_id,
                             bot_name=actor_name,
                         )
+                    await on_heartbeat()
                     if sent is not None:
                         sent_ids.append(int(sent.id))
                         if auto_pin and getattr(m, "text", None) and not getattr(m, "media", None):
@@ -1091,6 +1240,7 @@ class WorkerEngine:
                                 on_wait=on_wait,
                                 actor_name=actor_name,
                             )
+                            await on_heartbeat()
                             if ok_p:
                                 pin_ok += 1
                             else:
@@ -1098,11 +1248,16 @@ class WorkerEngine:
                                 if err_p and not pin_error:
                                     pin_error = err_p
                     else:
+                        await self.db.release_sent_log(job_id, dest_id, int(m.id))
                         failed_ids.append(int(m.id))
                         first_err = first_err or "Empty copy response"
+                except ChunkLeaseLost:
+                    raise
                 except errors.ChatForwardsRestricted as exc:
+                    await self.db.release_sent_log(job_id, dest_id, int(m.id))
                     raise RestrictedSourceDetected(format_rpc_error(exc)) from exc
                 except Exception as exc:
+                    await self.db.release_sent_log(job_id, dest_id, int(m.id))
                     failed_ids.append(int(m.id))
                     first_err = first_err or format_rpc_error(exc)
 
@@ -1125,6 +1280,7 @@ class WorkerEngine:
     async def _copy_restricted_to_dest(
         self,
         *,
+        job_id: str,
         client: Client,
         dest_id: int,
         dest_title: str,
@@ -1132,6 +1288,7 @@ class WorkerEngine:
         custom_caption: str | None,
         auto_pin: bool,
         on_wait: Any,
+        on_heartbeat: Any,
         actor_name: str = "-",
         userbot_actor_id: int | None = None,
     ) -> DestCopyOutcome:
@@ -1161,6 +1318,7 @@ class WorkerEngine:
                         chat_id=dest_id,
                         bot_name=actor_name,
                     )
+                    await on_heartbeat()
                     if sent:
                         sent_ids.append(int(sent.id))
                         if auto_pin:
@@ -1172,12 +1330,17 @@ class WorkerEngine:
                                 on_wait=on_wait,
                                 actor_name=actor_name,
                             )
+                            await on_heartbeat()
                             if ok_p:
                                 pin_ok += 1
                             else:
                                 pin_failed += 1
                                 if err_p and not pin_error:
                                     pin_error = err_p
+                    else:
+                        await self.db.release_sent_log(job_id, dest_id, int(m.id))
+                        failed_ids.append(int(m.id))
+                        first_err = first_err or "Empty text send response"
                 elif getattr(m, "media", None):
                     target_path = str(dl_dir / f"msg_{dest_id}_{m.id}")
                     # Download does NOT trigger the Userbot 60s send limiter
@@ -1188,7 +1351,9 @@ class WorkerEngine:
                         chat_id=dest_id,
                         bot_name=actor_name,
                     )
+                    await on_heartbeat()
                     if not downloaded:
+                        await self.db.release_sent_log(job_id, dest_id, int(m.id))
                         failed_ids.append(int(m.id))
                         first_err = first_err or "Media download returned empty"
                         continue
@@ -1205,9 +1370,11 @@ class WorkerEngine:
                             caption_override=cap_override,
                             actor_name=actor_name,
                         )
+                        await on_heartbeat()
                         if sent:
                             sent_ids.append(int(sent.id))
                         else:
+                            await self.db.release_sent_log(job_id, dest_id, int(m.id))
                             failed_ids.append(int(m.id))
                             first_err = first_err or "Upload returned empty"
                     finally:
@@ -1216,9 +1383,13 @@ class WorkerEngine:
                         except OSError:
                             pass
                 else:
+                    await self.db.release_sent_log(job_id, dest_id, int(m.id))
                     failed_ids.append(int(m.id))
                     first_err = first_err or "Unsupported restricted message type"
+            except ChunkLeaseLost:
+                raise
             except Exception as exc:
+                await self.db.release_sent_log(job_id, dest_id, int(m.id))
                 failed_ids.append(int(m.id))
                 first_err = first_err or format_rpc_error(exc)
 
@@ -1250,15 +1421,18 @@ class WorkerEngine:
         """Handle chunk failure; returns True if permanently marked failed, False if released to pending."""
         err = format_rpc_error(exc)
         attempts = int(chunk.get("attempts", 1))
+        lease_owner = bot_id if bot_id is not None else chunk.get("worker_id")
+        chunk_range = f"{chunk.get('from_id')}-{chunk.get('to_id')}"
         if attempts >= self.config.max_chunk_attempts:
-            await self.db.complete_chunk(
+            ok = await self.db.complete_chunk(
                 chunk["_id"],
                 sent=[],
                 error=err,
                 failed_msg_ids=list(chunk.get("msg_ids") or []),
                 mark_failed=True,
+                worker_id=lease_owner,
             )
-            if bot_id is not None:
+            if ok and bot_id is not None:
                 await self.db.record_worker_result(
                     chunk["job_id"],
                     bot_id,
@@ -1266,15 +1440,22 @@ class WorkerEngine:
                     len(chunk.get("msg_ids") or []),
                     self.set_bot_cooldown(bot_id, self.config.effective_worker_cooldown),
                 )
-            return True
-        await self.db.release_chunk_to_pending(chunk["_id"], error=err)
+            return ok
+        await self.db.release_chunk_to_pending(
+            chunk["_id"],
+            error=err,
+            worker_id=lease_owner,
+            job_id=chunk["job_id"],
+            chunk_range=chunk_range,
+            reason=err,
+        )
         return False
 
     async def _fail_remaining_chunks(self, job_id: str, reason: str) -> None:
         pending = await self.db._retry(
             "fail_remaining_chunks_find",
             lambda: self.db.chunks.find(
-                {"job_id": job_id, "status": {"$in": ["pending", "in_progress"]}}
+                {"job_id": job_id, "status": {"$in": ["pending", "claimed", "in_progress"]}}
             ).to_list(length=None),
         )
         for ch in pending:

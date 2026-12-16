@@ -74,6 +74,7 @@ class ForwarderService:
         self.user_sessions = user_sessions
         self.engine = engine
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
+        self._task_slots: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._scheduler_lock = asyncio.Lock()
         self._stopping = False
@@ -81,36 +82,52 @@ class ForwarderService:
         self._health_task: asyncio.Task[None] | None = None
         self._db_health_interval_seconds: float = 15.0
 
-    async def inspect_source_details(self, chat_ref: int | str) -> tuple[int, str, str, bool, bool]:
+    async def inspect_source_details(
+        self,
+        chat_ref: int | str,
+        *,
+        sender: str = "bots",
+        account_id: int | None = None,
+    ) -> tuple[int, str, str, bool, bool]:
         """Resolve source channel, title, username, restricted flag, and user_reader flag."""
         chat = None
         use_user_reader = False
 
-        try:
-            chat = await resolve_channel_safely(self.manager_client, chat_ref)
-        except Exception:
-            pass
-
-        if chat is None:
-            for bid in self.worker_pool.list_client_ids():
-                wclient = self.worker_pool.get_client(bid)
-                if wclient is None:
-                    continue
+        if sender == "userbot" and account_id is not None:
+            ub_client = self.user_sessions.get_session(int(account_id))
+            if ub_client is not None:
                 try:
-                    chat = await resolve_channel_safely(wclient, chat_ref)
-                    break
+                    chat = await resolve_channel_safely(ub_client, chat_ref)
+                    use_user_reader = True
                 except Exception:
-                    continue
+                    chat = None
 
-        if chat is None:
-            found = await self.user_sessions.find_session_for_chat(chat_ref)
-            if found is not None:
-                _, chat = found
-                use_user_reader = True
+        if chat is None and sender != "userbot":
+            try:
+                chat = await resolve_channel_safely(self.manager_client, chat_ref)
+            except Exception:
+                pass
+
+            if chat is None:
+                for bid in self.worker_pool.list_client_ids():
+                    wclient = self.worker_pool.get_client(bid)
+                    if wclient is None:
+                        continue
+                    try:
+                        chat = await resolve_channel_safely(wclient, chat_ref)
+                        break
+                    except Exception:
+                        continue
+
+            if chat is None:
+                found = await self.user_sessions.find_session_for_chat(chat_ref)
+                if found is not None:
+                    _, chat = found
+                    use_user_reader = True
 
         if chat is None:
             raise ValueError(
-                "Cannot access source channel. Add worker bots or a user session to the source channel."
+                "Cannot access source channel with the selected sender. Ensure it is added to the source channel."
             )
 
         is_restricted = bool(getattr(chat, "has_protected_content", False))
@@ -144,7 +161,11 @@ class ForwarderService:
     def build_started_message(job: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
         """Build the 'Forward Job Started' text and [Cancel] (DANGER) markup."""
         sender = str(job.get("sender") or "bots")
-        sender_label = "Userbot" if sender == "userbot" else "Bots"
+        acc_name = str(job.get("account_name") or "").strip()
+        if sender == "userbot":
+            sender_label = f"Userbot ({esc(acc_name)})" if acc_name else "Userbot"
+        else:
+            sender_label = "Bots"
         eta_val = job.get("eta_seconds")
         eta_line = f"\nEstimated time: <code>~{esc(format_duration(float(eta_val)))}</code>" if eta_val is not None else ""
         mode_line = (
@@ -173,6 +194,18 @@ class ForwarderService:
         )
         return text, markup
 
+    async def get_overlap_warning(self, destinations: list[int], *, exclude_job_id: str | None = None) -> str | None:
+        """Return a one-time warning if another running job targets any of these destinations."""
+        overlap_ids = await self.db.find_running_dest_overlap(destinations, exclude_job_id=exclude_job_id)
+        if not overlap_ids:
+            return None
+        ch_docs = await self.db.get_channels_by_ids(overlap_ids)
+        ch_map = {int(c["channel_id"]): (c.get("title") or str(c["channel_id"])) for c in ch_docs}
+        names = ", ".join(esc(ch_map.get(cid, str(cid))) for cid in overlap_ids)
+        return (
+            f"Note: Another running job also targets {names}; messages in shared destinations may interleave."
+        )
+
     async def enqueue_or_start_job(
         self,
         *,
@@ -188,14 +221,20 @@ class ForwarderService:
         use_user_reader: bool,
         completion_chat_id: int,
         sender: str = "bots",
+        account_id: int | None = None,
+        account_name: str = "",
     ) -> tuple[dict[str, Any], bool]:
-        """Start immediately if no job is running; otherwise add to Mongo queue.
+        """Start immediately if THIS sender slot is free; otherwise add to that slot's queue.
 
         Returns (job_doc, started_now).
         """
         async with self._scheduler_lock:
-            running = await self.db.get_running_job()
-            has_active_task = any(not t.done() for t in self._active_tasks.values())
+            slot = self.db.derive_job_slot(sender, account_id)
+            running = await self.db.get_running_job_for_slot(slot)
+            has_active_task = any(
+                (not t.done()) and (self._task_slots.get(jid) == slot)
+                for jid, t in self._active_tasks.items()
+            )
             should_queue = running is not None or has_active_task
             settings = await self.db.get_settings()
             chunk_sz = 1 if (sender == "userbot" or is_restricted) else self.config.effective_worker_chunk_size
@@ -224,6 +263,9 @@ class ForwarderService:
                 use_user_reader=use_user_reader,
                 status="queued" if should_queue else "running",
                 sender=sender,
+                account_id=account_id,
+                account_name=account_name,
+                slot=slot,
                 eta_seconds=eta_seconds,
             )
             if not should_queue:
@@ -266,7 +308,7 @@ class ForwarderService:
         return job
 
     async def resume_unfinished_jobs(self) -> int:
-        """Recover running jobs after restart, or launch oldest queued job if idle."""
+        """Recover running jobs across all slots after restart, and start queued jobs in free slots."""
         self._stopping = False
         if self._health_task is None or self._health_task.done():
             self._health_task = asyncio.create_task(self._db_health_loop(), name="db_health_monitor")
@@ -278,14 +320,15 @@ class ForwarderService:
         resumed = 0
         for job in running_jobs:
             job_id = job["job_id"]
+            slot = job.get("slot") or self.db.derive_job_slot(job.get("sender", "bots"), job.get("account_id"))
             reset_count = await self.db.reset_inflight_chunks_for_recovery(job_id)
-            log.info("Recovering job %s (reset %s in-progress chunks to pending)", job_id, reset_count)
-            await self.launch_job(job_id)
+            log.info("Recovering job %s on slot %s (reset %s in-progress chunks to pending)", job_id, slot, reset_count)
+            await self.launch_job(job_id, slot=slot)
             resumed += 1
-        if resumed == 0:
-            started = await self.schedule_next_queued_job()
-            if started is not None:
-                resumed += 1
+
+        started_free = await self.schedule_next_queued_job(slot=None)
+        if started_free is not None:
+            resumed += 1
         return resumed
 
     async def pause_job(self, job_id: str) -> dict[str, Any] | None:
@@ -309,14 +352,15 @@ class ForwarderService:
         return await self.db.get_job(job_id) or paused
 
     async def resume_job(self, job_id: str) -> tuple[dict[str, Any] | None, bool]:
-        """Put a paused job back into queue at its original position and start if slot is free.
+        """Put a paused job back into its slot's queue at its original position and start if free.
 
         Returns (job_doc, started_now).
         """
         resumed = await self.db.resume_paused_job(job_id)
         if resumed is None:
             return None, False
-        started = await self.schedule_next_queued_job()
+        slot = resumed.get("slot") or self.db.derive_job_slot(resumed.get("sender", "bots"), resumed.get("account_id"))
+        started = await self.schedule_next_queued_job(slot=slot)
         fresh = await self.db.get_job(job_id) or resumed
         started_now = bool(started is not None and started.get("job_id") == job_id)
         return fresh, started_now
@@ -349,7 +393,8 @@ class ForwarderService:
                 return "cancelled", fresh, forwarded, expected, has_failures
 
         await self.db.delete_job_details(job_id)
-        await self.db.recompute_queue_positions()
+        slot = job.get("slot") or self.db.derive_job_slot(job.get("sender", "bots"), job.get("account_id"))
+        await self.db.recompute_queue_positions(slot)
         return "removed", None, 0, 0, False
 
     async def resume_db_paused_jobs(self) -> int:
@@ -408,12 +453,19 @@ class ForwarderService:
             except Exception:
                 continue
 
-    async def launch_job(self, job_id: str) -> None:
+    async def launch_job(self, job_id: str, *, slot: str | None = None) -> None:
         """Spawn the background task for job_id if not already active."""
+        resolved_slot = slot
+        if resolved_slot is None:
+            j = await self.db.get_job(job_id)
+            if j is not None:
+                resolved_slot = j.get("slot") or self.db.derive_job_slot(j.get("sender", "bots"), j.get("account_id"))
         async with self._lock:
             existing = self._active_tasks.get(job_id)
             if existing is not None and not existing.done():
                 return
+            if resolved_slot is not None:
+                self._task_slots[job_id] = resolved_slot
             task = asyncio.create_task(self._run_and_notify(job_id), name=f"forward_job_{job_id}")
             self._active_tasks[job_id] = task
 
@@ -461,28 +513,36 @@ class ForwarderService:
         )
         return fresh, forwarded, expected, has_failures
 
-    async def schedule_next_queued_job(self) -> dict[str, Any] | None:
-        """Pop the oldest queued job and start it, notifying the creating admin."""
+    async def schedule_next_queued_job(self, slot: str | None = None) -> dict[str, Any] | None:
+        """Start the oldest queued job in `slot`, or start queued jobs across all free slots if None."""
         async with self._scheduler_lock:
             if self._stopping:
                 return None
-            next_job = await self.db.claim_next_queued_job()
-            if next_job is None:
-                return None
-            chat_id = int(next_job.get("completion_chat_id") or next_job["owner_id"])
-            text, markup = self.build_started_message(next_job)
-            try:
-                sent_msg = await send_ui(
-                    self.manager_client,
-                    chat_id,
-                    f"<b>Queued Job Starting Now</b>\n\n{text}",
-                    reply_markup=markup,
+            if slot is not None:
+                next_job = await self.db.claim_next_queued_job(slot=slot)
+                claimed_jobs = [next_job] if next_job is not None else []
+            else:
+                claimed_jobs = await self.db.claim_all_ready_queued_jobs()
+
+            for next_job in claimed_jobs:
+                j_slot = next_job.get("slot") or self.db.derive_job_slot(
+                    next_job.get("sender", "bots"),
+                    next_job.get("account_id"),
                 )
-                await self.db.set_job_start_message(next_job["job_id"], chat_id, int(sent_msg.id))
-            except Exception as exc:
-                log.warning("Failed sending queued job start notice for %s: %s", next_job["job_id"], exc)
-            await self.launch_job(next_job["job_id"])
-            return next_job
+                chat_id = int(next_job.get("completion_chat_id") or next_job["owner_id"])
+                text, markup = self.build_started_message(next_job)
+                try:
+                    sent_msg = await send_ui(
+                        self.manager_client,
+                        chat_id,
+                        f"<b>Queued Job Starting Now</b>\n\n{text}",
+                        reply_markup=markup,
+                    )
+                    await self.db.set_job_start_message(next_job["job_id"], chat_id, int(sent_msg.id))
+                except Exception as exc:
+                    log.warning("Failed sending queued job start notice for %s: %s", next_job["job_id"], exc)
+                await self.launch_job(next_job["job_id"], slot=j_slot)
+            return claimed_jobs[0] if claimed_jobs else None
 
     async def stop_all(self) -> None:
         """Cancel in-memory job runner tasks cleanly on shutdown (leaving Mongo state resumable)."""
@@ -571,9 +631,10 @@ class ForwarderService:
         finally:
             async with self._lock:
                 self._active_tasks.pop(job_id, None)
+                finished_slot = self._task_slots.pop(job_id, None)
             if not self._stopping and job_id not in self._db_paused_jobs:
                 try:
-                    await self.schedule_next_queued_job()
+                    await self.schedule_next_queued_job(slot=finished_slot)
                 except MongoUnreachableError:
                     pass
 

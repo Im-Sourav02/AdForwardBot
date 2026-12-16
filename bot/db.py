@@ -15,6 +15,7 @@ from pymongo import ASCENDING, ReturnDocument, UpdateOne
 from pymongo.errors import (
     AutoReconnect,
     ConnectionFailure,
+    DuplicateKeyError,
     NetworkTimeout,
     ServerSelectionTimeoutError,
 )
@@ -114,6 +115,7 @@ class Database:
         self.chunks = db["chunks"]
         self.job_workers = db["job_workers"]
         self.logs = db["logs"]
+        self.sent_log = db["sent_log"]
         self.channel_queue = db["channel_queue"]
         self.account_tasks = db["account_tasks"]
         self.mirror_queue = db["mirror_queue"]
@@ -160,14 +162,20 @@ class Database:
         await self.bots.create_index([("bot_id", ASCENDING)], unique=True)
         await self.channels.create_index([("channel_id", ASCENDING)], unique=True)
         await self.accounts.create_index([("user_id", ASCENDING)], unique=True)
+        await self.accounts.create_index([("role", ASCENDING)])
 
         await self.jobs.create_index([("status", ASCENDING)])
         await self.jobs.create_index([("status", ASCENDING), ("created_at", ASCENDING)])
+        await self.jobs.create_index([("slot", ASCENDING), ("status", ASCENDING), ("created_at", ASCENDING)])
         await self.jobs.create_index([("queue_order", ASCENDING)], unique=True)
         await self.jobs.create_index([("job_id", ASCENDING)], unique=True)
 
         await self.chunks.create_index([("job_id", ASCENDING), ("status", ASCENDING)])
         await self.chunks.create_index([("job_id", ASCENDING), ("chunk_index", ASCENDING)])
+        await self.sent_log.create_index(
+            [("job_id", ASCENDING), ("dest_id", ASCENDING), ("source_msg_id", ASCENDING)],
+            unique=True,
+        )
 
         await self.job_workers.create_index(
             [("job_id", ASCENDING), ("bot_id", ASCENDING)],
@@ -513,7 +521,7 @@ class Database:
         await self.bots.delete_one({"bot_id": int(bot_id)})
 
     # ------------------------------------------------------------------
-    # Backup / User Accounts & Main Session
+    # Backup / Userbot Accounts & Owner Session
     # ------------------------------------------------------------------
     async def upsert_account(
         self,
@@ -523,6 +531,7 @@ class Database:
         username: str | None = None,
         role: str = "backup",
         phone_masked: str | None = None,
+        is_owner: bool = False,
     ) -> dict[str, Any]:
         """Store or update an encrypted Telegram user session account."""
         set_fields: dict[str, Any] = {
@@ -530,23 +539,57 @@ class Database:
             "session_enc": session_enc,
             "username": username or "",
             "role": role,
+            "is_owner": bool(is_owner),
             "updated_at": utcnow(),
         }
         if phone_masked is not None:
             set_fields["phone_masked"] = phone_masked
-        doc = await self.accounts.find_one_and_update(
-            {"user_id": int(user_id)},
-            {
-                "$set": set_fields,
-                "$setOnInsert": {
-                    "user_id": int(user_id),
-                    "created_at": utcnow(),
+        doc = await self._retry(
+            "upsert_account",
+            lambda: self.accounts.find_one_and_update(
+                {"user_id": int(user_id)},
+                {
+                    "$set": set_fields,
+                    "$setOnInsert": {
+                        "user_id": int(user_id),
+                        "created_at": utcnow(),
+                    },
                 },
-            },
-            upsert=True,
-            return_document=ReturnDocument.AFTER,
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            ),
         )
         return doc
+
+    async def upsert_userbot_account(
+        self,
+        user_id: int,
+        name: str,
+        session_enc: str,
+        username: str | None = None,
+        phone_masked: str | None = None,
+        *,
+        is_owner: bool = False,
+    ) -> dict[str, Any]:
+        """Save or update a userbot session (role='userbot', with unique is_owner=True)."""
+        uid = int(user_id)
+        if is_owner:
+            await self._retry(
+                "clear_previous_owner_account",
+                lambda: self.accounts.update_many(
+                    {"user_id": {"$ne": uid}, "$or": [{"is_owner": True}, {"role": "main"}]},
+                    {"$set": {"is_owner": False, "role": "userbot"}},
+                ),
+            )
+        return await self.upsert_account(
+            user_id=uid,
+            name=name,
+            session_enc=session_enc,
+            username=username,
+            role="userbot",
+            phone_masked=phone_masked,
+            is_owner=bool(is_owner),
+        )
 
     async def upsert_main_account(
         self,
@@ -556,28 +599,99 @@ class Database:
         username: str | None = None,
         phone_masked: str | None = None,
     ) -> dict[str, Any]:
-        """Save or replace the main user session account (role='main')."""
-        await self.accounts.delete_many({"role": "main", "user_id": {"$ne": int(user_id)}})
-        return await self.upsert_account(
+        """Save or replace the unique owner userbot account (role='userbot', is_owner=True)."""
+        return await self.upsert_userbot_account(
             user_id=user_id,
             name=name,
             session_enc=session_enc,
             username=username,
-            role="main",
             phone_masked=phone_masked,
+            is_owner=True,
+        )
+
+    async def get_owner_account(self) -> dict[str, Any] | None:
+        """Fetch the single owner userbot account (is_owner=True, or legacy role='main')."""
+        return await self._retry(
+            "get_owner_account",
+            lambda: self.accounts.find_one({"$or": [{"is_owner": True}, {"role": "main"}]}),
         )
 
     async def get_main_account(self) -> dict[str, Any] | None:
-        """Fetch the primary setup user session (role='main')."""
-        return await self.accounts.find_one({"role": "main"})
+        """Backward-compatible alias for get_owner_account()."""
+        return await self.get_owner_account()
+
+    async def list_userbot_accounts(self) -> list[dict[str, Any]]:
+        """Return all logged-in userbot accounts (owner first, then regular userbots)."""
+        docs = await self._retry(
+            "list_userbot_accounts",
+            lambda: self.accounts.find({"role": {"$in": ["userbot", "main"]}}).to_list(length=None),
+        )
+        docs.sort(
+            key=lambda a: (
+                0 if (a.get("is_owner") or a.get("role") == "main") else 1,
+                int(a.get("user_id", 0)),
+            )
+        )
+        return docs
+
+    async def list_userbots_page(
+        self,
+        page: int,
+        page_size: int = 8,
+    ) -> tuple[list[dict[str, Any]], int, int, int]:
+        """Return (userbots_on_page, clamped_page, total_pages, total_count)."""
+        all_docs = await self.list_userbot_accounts()
+        total = len(all_docs)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        clamped = max(0, min(page, total_pages - 1))
+        start = clamped * page_size
+        return all_docs[start : start + page_size], clamped, total_pages, total
 
     async def list_accounts(self) -> list[dict[str, Any]]:
-        """Return backup user accounts (excluding role='main') sorted by user_id."""
-        return await self.accounts.find({"role": {"$ne": "main"}}).sort("user_id", ASCENDING).to_list(length=None)
+        """Return backup user accounts (role='backup') sorted by user_id."""
+        return await self._retry(
+            "list_accounts",
+            lambda: self.accounts.find({"$or": [{"role": "backup"}, {"role": {"$exists": False}}]})
+            .sort("user_id", ASCENDING)
+            .to_list(length=None),
+        )
 
     async def list_all_accounts(self) -> list[dict[str, Any]]:
-        """Return all stored user accounts (main and backup)."""
-        return await self.accounts.find({}).sort("user_id", ASCENDING).to_list(length=None)
+        """Return all stored user accounts (userbots and backup)."""
+        return await self._retry(
+            "list_all_accounts",
+            lambda: self.accounts.find({}).sort("user_id", ASCENDING).to_list(length=None),
+        )
+
+    async def find_userbot_usage(self, account_id: int) -> list[str]:
+        """Return human-readable reasons preventing logout of account_id (active jobs/tasks)."""
+        aid = int(account_id)
+        reasons: list[str] = []
+        jobs = await self._retry(
+            "find_userbot_usage_jobs",
+            lambda: self.jobs.find(
+                {
+                    "status": {"$in": ["running", "queued"]},
+                    "$or": [{"account_id": aid}, {"slot": f"userbot:{aid}"}],
+                },
+                {"job_id": 1, "status": 1},
+            ).to_list(length=None),
+        )
+        for j in jobs:
+            reasons.append(f"{j.get('status')} forward job {j.get('job_id')}")
+        tasks = await self._retry(
+            "find_userbot_usage_tasks",
+            lambda: self.account_tasks.find({"account_id": aid, "state": "running"}).to_list(length=None),
+        )
+        for t in tasks:
+            reasons.append(f"active account task ({t.get('type')})")
+        return reasons
+
+    async def delete_account_session(self, account_id: int) -> None:
+        """Delete a logged-out userbot account record and its tasks."""
+        aid = int(account_id)
+        await self._retry("delete_userbot_tasks", lambda: self.account_tasks.delete_many({"account_id": aid}))
+        await self._retry("delete_userbot_account", lambda: self.accounts.delete_one({"user_id": aid}))
 
     async def get_account(self, user_id: int) -> dict[str, Any] | None:
         """Fetch a user account by user_id."""
@@ -707,6 +821,15 @@ class Database:
         )
         return int(doc["seq"])
 
+    @staticmethod
+    def derive_job_slot(sender: str, account_id: int | None = None) -> str:
+        """Return canonical running slot id ('bots' or 'userbot:<account_id>')."""
+        if str(sender or "bots") == "userbot":
+            if account_id is not None:
+                return f"userbot:{int(account_id)}"
+            return "userbot"
+        return "bots"
+
     async def create_job_with_chunks(
         self,
         *,
@@ -726,6 +849,9 @@ class Database:
         status: str = "running",
         source_username: str | None = None,
         sender: str = "bots",
+        account_id: int | None = None,
+        account_name: str = "",
+        slot: str | None = None,
         eta_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Create a job document and insert all message chunks into MongoDB."""
@@ -733,8 +859,9 @@ class Database:
         job_id = new_job_id()
         now = utcnow()
         queue_order = await self._next_job_order()
+        resolved_slot = slot or self.derive_job_slot(sender, account_id)
         position = (
-            await self.jobs.count_documents({"status": "queued"}) + 1
+            await self.jobs.count_documents({"status": "queued", "slot": resolved_slot}) + 1
             if status == "queued"
             else 0
         )
@@ -773,6 +900,9 @@ class Database:
             "destinations": [int(d) for d in destinations],
             "mode": mode,
             "sender": sender,
+            "account_id": int(account_id) if account_id is not None else None,
+            "account_name": account_name or "",
+            "slot": resolved_slot,
             "eta_seconds": eta_seconds,
             "caption": caption,
             "auto_pin": bool(auto_pin),
@@ -799,13 +929,47 @@ class Database:
             await self.chunks.insert_many(chunk_docs)
         return job_doc
 
-    async def get_running_job(self) -> dict[str, Any] | None:
-        """Return the currently running forward job, or None."""
-        return await self._retry("get_running_job", lambda: self.jobs.find_one({"status": "running"}))
+    async def get_running_job(self, slot: str | None = None) -> dict[str, Any] | None:
+        """Return the currently running forward job (optionally scoped to slot), or None."""
+        query: dict[str, Any] = {"status": "running"}
+        if slot is not None:
+            query["slot"] = slot
+        return await self._retry("get_running_job", lambda: self.jobs.find_one(query))
 
-    async def count_queued_jobs(self) -> int:
-        """Count jobs currently waiting in queued state."""
-        return await self._retry("count_queued_jobs", lambda: self.jobs.count_documents({"status": "queued"}))
+    async def get_running_job_for_slot(self, slot: str) -> dict[str, Any] | None:
+        """Return the currently running job for a specific slot, or None."""
+        return await self._retry(
+            "get_running_job_for_slot",
+            lambda: self.jobs.find_one({"status": "running", "slot": slot}),
+        )
+
+    async def find_running_dest_overlap(
+        self,
+        destinations: list[int],
+        *,
+        exclude_job_id: str | None = None,
+    ) -> list[int]:
+        """Return destination channel IDs targeted by both destinations and any running job."""
+        dest_set = {int(d) for d in destinations}
+        if not dest_set:
+            return []
+        running = await self.list_running_jobs()
+        overlap: set[int] = set()
+        for r in running:
+            if exclude_job_id and r.get("job_id") == exclude_job_id:
+                continue
+            for d in r.get("destinations") or []:
+                d_int = int(d)
+                if d_int in dest_set:
+                    overlap.add(d_int)
+        return sorted(overlap)
+
+    async def count_queued_jobs(self, slot: str | None = None) -> int:
+        """Count jobs currently waiting in queued state (optionally for one slot)."""
+        query: dict[str, Any] = {"status": "queued"}
+        if slot is not None:
+            query["slot"] = slot
+        return await self._retry("count_queued_jobs", lambda: self.jobs.count_documents(query))
 
     async def list_active_queue_jobs(self) -> list[dict[str, Any]]:
         """Return all running, queued, and paused jobs ordered with running first, then queue_order."""
@@ -830,33 +994,79 @@ class Database:
         start = clamped * page_size
         return all_docs[start : start + page_size], clamped, total_pages, total
 
-    async def claim_next_queued_job(self) -> dict[str, Any] | None:
-        """Atomically promote the oldest queued job to running (if none is running)."""
-        if await self.get_running_job() is not None:
-            return None
+    async def claim_next_queued_job(self, slot: str | None = None) -> dict[str, Any] | None:
+        """Atomically promote the oldest queued job to running for slot (or any free slot)."""
         now = utcnow()
-        doc = await self._retry(
-            "claim_next_queued_job",
-            lambda: self.jobs.find_one_and_update(
-                {"status": "queued"},
-                {"$set": {"status": "running", "started_at": now, "position": 0, "pause_reason": None}},
-                sort=[("queue_order", ASCENDING), ("created_at", ASCENDING)],
-                return_document=ReturnDocument.AFTER,
-            ),
-        )
-        if doc is not None:
-            await self.recompute_queue_positions()
-        return doc
+        if slot is not None:
+            if await self.get_running_job_for_slot(slot) is not None:
+                return None
+            doc = await self._retry(
+                "claim_next_queued_job_slot",
+                lambda: self.jobs.find_one_and_update(
+                    {"status": "queued", "slot": slot},
+                    {"$set": {"status": "running", "started_at": now, "position": 0, "pause_reason": None}},
+                    sort=[("queue_order", ASCENDING), ("created_at", ASCENDING)],
+                    return_document=ReturnDocument.AFTER,
+                ),
+            )
+            if doc is not None:
+                await self.recompute_queue_positions(slot)
+            return doc
 
-    async def recompute_queue_positions(self) -> None:
-        """Update 1-based position field on all remaining queued jobs."""
-        queued = await self._retry(
-            "recompute_queue_positions_find",
+        running_jobs = await self.list_running_jobs()
+        busy_slots = {
+            r.get("slot") or self.derive_job_slot(r.get("sender", "bots"), r.get("account_id"))
+            for r in running_jobs
+        }
+        queued_docs = await self._retry(
+            "find_queued_jobs_for_free_slots",
             lambda: self.jobs.find({"status": "queued"})
             .sort([("queue_order", ASCENDING), ("created_at", ASCENDING)])
             .to_list(length=None),
         )
-        for pos, doc in enumerate(queued, start=1):
+        for cand in queued_docs:
+            cand_slot = cand.get("slot") or self.derive_job_slot(cand.get("sender", "bots"), cand.get("account_id"))
+            if cand_slot in busy_slots:
+                continue
+            doc = await self._retry(
+                "claim_next_queued_job",
+                lambda jid=cand["job_id"]: self.jobs.find_one_and_update(
+                    {"job_id": jid, "status": "queued"},
+                    {"$set": {"status": "running", "started_at": now, "position": 0, "pause_reason": None}},
+                    return_document=ReturnDocument.AFTER,
+                ),
+            )
+            if doc is not None:
+                await self.recompute_queue_positions(cand_slot)
+                return doc
+        return None
+
+    async def claim_all_ready_queued_jobs(self) -> list[dict[str, Any]]:
+        """Promote one queued job per currently idle slot and return the claimed jobs."""
+        claimed: list[dict[str, Any]] = []
+        while True:
+            job = await self.claim_next_queued_job(slot=None)
+            if job is None:
+                break
+            claimed.append(job)
+        return claimed
+
+    async def recompute_queue_positions(self, slot: str | None = None) -> None:
+        """Update 1-based per-slot position field on remaining queued jobs."""
+        query: dict[str, Any] = {"status": "queued"}
+        if slot is not None:
+            query["slot"] = slot
+        queued = await self._retry(
+            "recompute_queue_positions_find",
+            lambda: self.jobs.find(query)
+            .sort([("queue_order", ASCENDING), ("created_at", ASCENDING)])
+            .to_list(length=None),
+        )
+        per_slot_pos: dict[str, int] = {}
+        for doc in queued:
+            s_key = doc.get("slot") or self.derive_job_slot(doc.get("sender", "bots"), doc.get("account_id"))
+            pos = per_slot_pos.get(s_key, 0) + 1
+            per_slot_pos[s_key] = pos
             await self._retry(
                 "recompute_queue_positions_update",
                 lambda d=doc, p=pos: self.jobs.update_one({"_id": d["_id"]}, {"$set": {"position": p}}),
@@ -1020,36 +1230,82 @@ class Database:
         self,
         job_id: str,
         worker_id: int,
-        lease_seconds: int = 30,
+        lease_seconds: int = 300,
     ) -> dict[str, Any] | None:
         """Atomically claim the next pending chunk (find_one_and_update on status=pending)."""
-        return await self._retry(
+        now = utcnow()
+        doc = await self._retry(
             "claim_next_pending_chunk",
             lambda: self.chunks.find_one_and_update(
                 {"job_id": job_id, "status": "pending"},
                 {
                     "$set": {
-                        "status": "in_progress",
+                        "status": "claimed",
                         "worker_id": int(worker_id),
-                        "lease_until": utcnow() + timedelta(seconds=lease_seconds),
-                        "updated_at": utcnow(),
+                        "lease_until": now + timedelta(seconds=lease_seconds),
+                        "updated_at": now,
                     },
                     "$inc": {"attempts": 1},
                 },
-                sort=[("chunk_index", ASCENDING)],
+                sort=[("from_id", ASCENDING)],
                 return_document=ReturnDocument.AFTER,
             ),
         )
+        if doc is not None:
+            log.info(
+                "[chunk_claimed] job=%s worker=%s range=%s-%s lease=%ss attempt=%s",
+                job_id,
+                int(worker_id),
+                doc.get("from_id"),
+                doc.get("to_id"),
+                lease_seconds,
+                doc.get("attempts"),
+            )
+        return doc
 
-    async def refresh_chunk_lease(self, chunk_id: Any, lease_seconds: int = 30) -> None:
+    async def renew_chunk_lease(
+        self,
+        chunk_id: Any,
+        worker_id: int,
+        lease_seconds: int = 300,
+    ) -> bool:
+        """Extend lease_until with fenced ownership check; return False if lease lost."""
+        res = await self._retry(
+            "renew_chunk_lease",
+            lambda: self.chunks.update_one(
+                {
+                    "_id": chunk_id,
+                    "worker_id": int(worker_id),
+                    "status": {"$in": ["claimed", "in_progress"]},
+                },
+                {
+                    "$set": {
+                        "lease_until": utcnow() + timedelta(seconds=lease_seconds),
+                        "updated_at": utcnow(),
+                    }
+                },
+            ),
+        )
+        return bool(res.matched_count > 0)
+
+    async def refresh_chunk_lease(
+        self,
+        chunk_id: Any,
+        lease_seconds: int = 300,
+        *,
+        worker_id: int | None = None,
+    ) -> bool:
         """Extend lease_until while a worker sleeps during FloodWait or uploads."""
-        await self._retry(
+        if worker_id is not None:
+            return await self.renew_chunk_lease(chunk_id, int(worker_id), lease_seconds)
+        res = await self._retry(
             "refresh_chunk_lease",
             lambda: self.chunks.update_one(
-                {"_id": chunk_id, "status": "in_progress"},
+                {"_id": chunk_id, "status": {"$in": ["claimed", "in_progress"]}},
                 {"$set": {"lease_until": utcnow() + timedelta(seconds=lease_seconds), "updated_at": utcnow()}},
             ),
         )
+        return bool(res.matched_count > 0)
 
     async def complete_chunk(
         self,
@@ -1061,13 +1317,19 @@ class Database:
         pin_ok: int = 0,
         pin_failed: int = 0,
         pin_error: str | None = None,
-    ) -> None:
-        """Mark a chunk as done (or failed) and store sent message IDs and pin stats."""
+        *,
+        worker_id: int | None = None,
+    ) -> bool:
+        """Mark a chunk as done (or failed), fenced by worker_id & claimed status when provided."""
         status = "failed" if mark_failed else "done"
-        await self._retry(
+        filt: dict[str, Any] = {"_id": chunk_id}
+        if worker_id is not None:
+            filt["worker_id"] = int(worker_id)
+            filt["status"] = {"$in": ["claimed", "in_progress"]}
+        res = await self._retry(
             "complete_chunk",
             lambda: self.chunks.update_one(
-                {"_id": chunk_id},
+                filt,
                 {
                     "$set": {
                         "status": status,
@@ -1083,9 +1345,23 @@ class Database:
                 },
             ),
         )
+        return bool(res.matched_count > 0)
 
-    async def release_chunk_to_pending(self, chunk_id: Any, error: str | None = None) -> None:
-        """Return an in_progress chunk back to pending (e.g. on lease timeout or crash)."""
+    async def release_chunk_to_pending(
+        self,
+        chunk_id: Any,
+        error: str | None = None,
+        *,
+        worker_id: int | None = None,
+        job_id: str | None = None,
+        chunk_range: str | None = None,
+        reason: str = "released",
+    ) -> bool:
+        """Return a claimed/in_progress chunk back to pending (fenced when worker_id is provided)."""
+        filt: dict[str, Any] = {"_id": chunk_id}
+        if worker_id is not None:
+            filt["worker_id"] = int(worker_id)
+            filt["status"] = {"$in": ["claimed", "in_progress"]}
         update: dict[str, Any] = {
             "status": "pending",
             "worker_id": None,
@@ -1094,40 +1370,84 @@ class Database:
         }
         if error is not None:
             update["error"] = error
-        await self._retry(
-            "release_chunk_to_pending",
-            lambda: self.chunks.update_one({"_id": chunk_id}, {"$set": update}),
-        )
-
-    async def release_expired_leases(self, job_id: str) -> int:
-        """Reclaim any chunks in_progress whose lease_until has expired."""
-        now = utcnow()
         res = await self._retry(
-            "release_expired_leases",
-            lambda: self.chunks.update_many(
+            "release_chunk_to_pending",
+            lambda: self.chunks.update_one(filt, {"$set": update}),
+        )
+        if res.matched_count > 0:
+            log.info(
+                "[chunk_released] job=%s worker=%s range=%s reason=%s",
+                job_id or "-",
+                worker_id if worker_id is not None else "-",
+                chunk_range or str(chunk_id),
+                reason,
+            )
+        return bool(res.matched_count > 0)
+
+    async def reclaim_expired_leases(self, job_id: str) -> list[dict[str, Any]]:
+        """Reclaim any claimed/in_progress chunks whose lease_until has expired and log each."""
+        now = utcnow()
+        expired = await self._retry(
+            "find_expired_leases",
+            lambda: self.chunks.find(
                 {
                     "job_id": job_id,
-                    "status": "in_progress",
+                    "status": {"$in": ["claimed", "in_progress"]},
                     "lease_until": {"$lt": now},
-                },
-                {
-                    "$set": {
-                        "status": "pending",
-                        "worker_id": None,
-                        "lease_until": None,
-                        "updated_at": now,
-                    }
-                },
-            ),
+                }
+            ).to_list(length=None),
         )
-        return int(res.modified_count)
+        reclaimed: list[dict[str, Any]] = []
+        for ch in expired:
+            prev_worker = ch.get("worker_id")
+            updated = await self._retry(
+                "reclaim_one_expired_lease",
+                lambda cid=ch["_id"]: self.chunks.find_one_and_update(
+                    {
+                        "_id": cid,
+                        "status": {"$in": ["claimed", "in_progress"]},
+                        "lease_until": {"$lt": utcnow()},
+                    },
+                    {
+                        "$set": {
+                            "status": "pending",
+                            "worker_id": None,
+                            "lease_until": None,
+                            "updated_at": utcnow(),
+                        }
+                    },
+                    return_document=ReturnDocument.AFTER,
+                ),
+            )
+            if updated is not None:
+                log.warning(
+                    "[chunk_lease_expired] job=%s worker=%s range=%s-%s",
+                    job_id,
+                    prev_worker,
+                    ch.get("from_id"),
+                    ch.get("to_id"),
+                )
+                reclaimed.append(
+                    {
+                        "chunk_id": ch["_id"],
+                        "from_id": ch.get("from_id"),
+                        "to_id": ch.get("to_id"),
+                        "worker_id": prev_worker,
+                    }
+                )
+        return reclaimed
+
+    async def release_expired_leases(self, job_id: str) -> int:
+        """Reclaim any claimed/in_progress chunks whose lease_until has expired."""
+        reclaimed = await self.reclaim_expired_leases(job_id)
+        return len(reclaimed)
 
     async def reset_inflight_chunks_for_recovery(self, job_id: str) -> int:
-        """Reset all in_progress chunks of an interrupted job back to pending on startup."""
+        """Reset all claimed/in_progress chunks of an interrupted job back to pending on startup."""
         res = await self._retry(
             "reset_inflight_chunks_for_recovery",
             lambda: self.chunks.update_many(
-                {"job_id": job_id, "status": "in_progress"},
+                {"job_id": job_id, "status": {"$in": ["claimed", "in_progress"]}},
                 {
                     "$set": {
                         "status": "pending",
@@ -1140,6 +1460,37 @@ class Database:
         )
         return int(res.modified_count)
 
+    async def reserve_sent_log(
+        self,
+        job_id: str,
+        dest_id: int,
+        source_msg_id: int,
+        *,
+        worker_id: int | None = None,
+    ) -> bool:
+        """Atomically reserve (job_id, dest_id, source_msg_id) in sent_log; False on duplicate."""
+        doc = {
+            "job_id": job_id,
+            "dest_id": int(dest_id),
+            "source_msg_id": int(source_msg_id),
+            "worker_id": worker_id,
+            "ts": utcnow(),
+        }
+        try:
+            await self._retry("reserve_sent_log", lambda: self.sent_log.insert_one(doc))
+            return True
+        except DuplicateKeyError:
+            return False
+
+    async def release_sent_log(self, job_id: str, dest_id: int, source_msg_id: int) -> None:
+        """Remove an unused sent_log reservation if the Telegram send itself failed before succeeding."""
+        await self._retry(
+            "release_sent_log",
+            lambda: self.sent_log.delete_one(
+                {"job_id": job_id, "dest_id": int(dest_id), "source_msg_id": int(source_msg_id)}
+            ),
+        )
+
     async def set_turn_ptr(self, job_id: str, turn_ptr: int) -> None:
         """Persist the ordered-mode clockwise turn pointer on the job."""
         await self._retry(
@@ -1148,7 +1499,7 @@ class Database:
         )
 
     async def get_job_chunk_counts(self, job_id: str) -> dict[str, int]:
-        """Return counts of pending, in_progress, done, failed, and cancelled chunks for a job."""
+        """Return counts of pending, claimed/in_progress, done, failed, and cancelled chunks for a job."""
         docs = await self._retry(
             "get_job_chunk_counts",
             lambda: self.chunks.find(
@@ -1158,6 +1509,7 @@ class Database:
         )
         counts = {
             "pending": 0,
+            "claimed": 0,
             "in_progress": 0,
             "done": 0,
             "failed": 0,
@@ -1166,7 +1518,11 @@ class Database:
         }
         for d in docs:
             st = d.get("status", "pending")
-            counts[st] = counts.get(st, 0) + 1
+            if st in ("claimed", "in_progress"):
+                counts["claimed"] += 1
+                counts["in_progress"] += 1
+            else:
+                counts[st] = counts.get(st, 0) + 1
             if d.get("failed_msg_ids"):
                 counts["partial_failures"] += 1
         return counts
@@ -1251,9 +1607,10 @@ class Database:
         return requeued
 
     async def delete_job_details(self, job_id: str) -> None:
-        """Delete job-scoped records ONLY: chunks, logs, job_workers, jobs."""
+        """Delete job-scoped records ONLY: chunks, logs, sent_log, job_workers, jobs."""
         await self.chunks.delete_many({"job_id": job_id})
         await self.logs.delete_many({"job_id": job_id})
+        await self.sent_log.delete_many({"job_id": job_id})
         await self.job_workers.delete_many({"job_id": job_id})
         await self.jobs.delete_one({"job_id": job_id})
 

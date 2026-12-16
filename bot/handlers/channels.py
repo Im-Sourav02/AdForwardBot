@@ -94,7 +94,10 @@ async def handle_stop_channels(ctx: AppContext, message: Message, uid: int) -> N
     new_count, total_processed = await ctx.db.bulk_upsert_channels(items)
 
     channel_ids = [int(it["channel_id"]) for it in items]
-    promoted_ok, promoted_total = await ctx.promoter.promote_all_bots_in_channels(channel_ids)
+    async with ctx.promotion_guard():
+        promoted_ok, promoted_total, promo_failures = await ctx.promoter.promote_all_bots_in_channels_detailed(
+            channel_ids
+        )
     saved_docs = await ctx.db.get_channels_by_ids(channel_ids)
     queued_clones = await ctx.queue_service.enqueue_for_destinations(saved_docs)
 
@@ -104,6 +107,10 @@ async def handle_stop_channels(ctx: AppContext, message: Message, uid: int) -> N
         f"Worker promotions: <code>{promoted_ok}/{promoted_total}</code>\n"
         f"Backup clone creations queued: <code>{queued_clones}</code>"
     )
+    if promo_failures and ctx.user_sessions.get_owner_session() is None:
+        summary += "\n\nNote: Owner session not configured. Run Setup first so workers can be promoted."
+    elif promo_failures:
+        summary += "\n\nPromotion failures:\n" + "\n".join(f"• {esc(f)}" for f in promo_failures[:5])
     markup = InlineKeyboardMarkup(
         [
             [

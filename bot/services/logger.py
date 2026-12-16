@@ -54,6 +54,17 @@ def format_chunk_log_line(
     else:
         status_part = f"{success_count} successful"
 
+    if sender == "userbot":
+        if not bot_name.startswith("Userbot "):
+            bot_part = f"Userbot {bot_part}"
+        return f"{bot_part} - Forwarded from {src_part} - {status_part} in {dest_part}" + (
+            f" in {', '.join(esc(a) for a in account_names)} (user accounts)" if account_names else ""
+        ) + (
+            f" | Pinned {pin_ok}, failed {pin_failed}"
+            + (f" ({esc(redact_secrets(pin_error))})" if pin_failed > 0 and pin_error else "")
+            if (pin_ok > 0 or pin_failed > 0)
+            else ""
+        )
     base = f"{bot_part} - Forwarded from {src_part} - {status_part} in {dest_part}"
     if account_names:
         accs = ", ".join(esc(a) for a in account_names)
@@ -64,8 +75,7 @@ def format_chunk_log_line(
             pin_part += f" ({esc(redact_secrets(pin_error))})"
         base = f"{base}{pin_part}"
     if sender:
-        sender_label = "Userbot" if sender == "userbot" else "Bots"
-        return f"[{sender_label}] {base}"
+        return f"[Bots] {base}"
     return base
 
 

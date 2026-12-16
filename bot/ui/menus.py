@@ -37,6 +37,9 @@ def start_menu() -> tuple[str, InlineKeyboardMarkup]:
             ],
             [
                 btn("Forward", "m:fwd", style=ButtonStyle.PRIMARY),
+                btn("Delete", "del_start", style=ButtonStyle.PRIMARY),
+            ],
+            [
                 btn("Settings", "m:set", style=ButtonStyle.PRIMARY),
             ],
         ]
@@ -241,11 +244,12 @@ def settings_keyboard(settings: dict[str, Any]) -> InlineKeyboardMarkup:
         [
             [btn("Caption", "st:cap"), btn("Admins", "adm_list:0")],
             [toggle_btn(pin_label, auto_pin, "st:pin")],
-            [btn("Bots", "st:bots"), btn("Queue", "q_list:0")],
+            [btn("Bots", "st:bots"), btn("Userbots", "ub_list:0")],
             [
+                btn("Queue", "q_list:0"),
                 btn("Setup", "set_setup", style=ButtonStyle.PRIMARY),
-                btn("Config Workers", "set_cfgw", style=ButtonStyle.PRIMARY),
             ],
+            [btn("Config Workers", "set_cfgw", style=ButtonStyle.PRIMARY)],
             [btn("Back", "m:home")],
         ]
     )
@@ -543,7 +547,7 @@ def forward_mode_menu(
 
 def forward_sender_menu() -> tuple[str, InlineKeyboardMarkup]:
     """Ask which sender (Bots or Userbot) to use at the start of the Forward flow."""
-    text = "<b>Send with?</b>\n\nChoose whether worker bots or your Userbot main session will copy messages."
+    text = "<b>Send with?</b>\n\nChoose whether worker bots or a logged-in Userbot account will copy messages."
     markup = InlineKeyboardMarkup(
         [
             [
@@ -554,6 +558,23 @@ def forward_sender_menu() -> tuple[str, InlineKeyboardMarkup]:
         ]
     )
     return text, markup
+
+
+def forward_userbots_menu(
+    accounts: list[dict[str, Any]],
+    *,
+    cancel_cb: str = "fw:x",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """List all logged-in userbot accounts for selection in the Forward wizard."""
+    text = "<b>Select Userbot</b>\n\nChoose which logged-in userbot account should send messages:"
+    rows: list[list[Any]] = []
+    for acc in accounts:
+        uid = int(acc["user_id"])
+        name = str(acc.get("name") or uid)
+        prefix = "👑 " if (acc.get("is_owner") or acc.get("role") == "main") else ""
+        rows.append([btn(_truncate_label(f"{prefix}{name}"), f"fw_acc:{uid}")])
+    rows.append([btn("Cancel", cancel_cb, style=ButtonStyle.DANGER)])
+    return text, InlineKeyboardMarkup(rows)
 
 
 def forward_restricted_switch_menu(source_title: str) -> tuple[str, InlineKeyboardMarkup]:
@@ -582,13 +603,17 @@ def forward_start_menu(
     is_restricted: bool,
     sender: str = "bots",
     eta_text: str | None = None,
+    account_name: str = "",
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build the final Start confirmation screen for a Forward job."""
     low, high = min(first_id, last_id), max(first_id, last_id)
     count = high - low + 1
     dest_lines = ", ".join(esc(t) for t in dest_titles)
     cap_label = "Custom caption" if caption else "Original caption"
-    sender_label = "Userbot" if sender == "userbot" else "Bots"
+    if sender == "userbot":
+        sender_label = f"Userbot ({esc(account_name)})" if account_name else "Userbot"
+    else:
+        sender_label = "Bots"
     mode_line = "" if sender == "userbot" else f"\nMode: <b>{'Ordered' if mode == 'ordered' else 'Fast'}</b>"
     eta_line = f"\nEstimated time: <code>~{esc(eta_text)}</code>" if eta_text else ""
     restricted_line = (
@@ -804,8 +829,14 @@ def queue_menu(
     start_num = page * 8 + 1
     for offset, job in enumerate(jobs):
         num = start_num + offset
+        j_sender = str(job.get("sender") or "bots")
+        j_acc_name = str(job.get("account_name") or "").strip()
+        if j_sender == "userbot":
+            sender_tag = f"Userbot {j_acc_name}" if j_acc_name else "Userbot"
+        else:
+            sender_tag = "Bots"
         suffix = " (Paused)" if job.get("status") == "paused" else ""
-        label = f"{num}. {job['first_id']} - {job['last_id']}{suffix}"
+        label = _truncate_label(f"{num}. {job['first_id']} - {job['last_id']} [{sender_tag}]{suffix}", 42)
         style = ButtonStyle.SUCCESS if job.get("status") == "running" else ButtonStyle.DEFAULT
         rows.append([btn(label, f"q_job:{job['job_id']}", style=style)])
 
@@ -841,7 +872,11 @@ def queue_job_detail_menu(
     status_val = str(job.get("status") or "queued")
     status_label = status_val.title()
     sender = str(job.get("sender") or "bots")
-    sender_label = "Userbot" if sender == "userbot" else "Bots"
+    acc_name = str(job.get("account_name") or "").strip()
+    if sender == "userbot":
+        sender_label = f"Userbot ({esc(acc_name)})" if acc_name else "Userbot"
+    else:
+        sender_label = "Bots"
     mode_line = (
         ""
         if sender == "userbot"
@@ -958,3 +993,158 @@ def config_workers_confirm_menu(
         ]
     )
     return "\n".join(lines), markup
+
+
+# ------------------------------------------------------------------
+# Userbots Management Menus (/login, /logout, Settings > Userbots)
+# ------------------------------------------------------------------
+def userbots_menu(
+    accounts: list[dict[str, Any]],
+    page: int,
+    total_pages: int,
+    total_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build the paginated Userbots management screen (owner marked with crown)."""
+    text = (
+        f"<b>Userbot Accounts</b>\n"
+        f"Logged in userbots: <code>{total_count}</code>\n\n"
+        "Tap an account for status & logout, or add a new userbot."
+    )
+    rows: list[list[Any]] = []
+    for acc in accounts:
+        uid = int(acc["user_id"])
+        name = str(acc.get("name") or uid)
+        is_owner = bool(acc.get("is_owner") or acc.get("role") == "main")
+        prefix = "👑 " if is_owner else ""
+        rows.append([btn(_truncate_label(f"{prefix}{name}"), f"ub:{uid}")])
+
+    if total_pages > 1:
+        prev_page = max(0, page - 1)
+        next_page = min(total_pages - 1, page + 1)
+        rows.append(
+            [
+                btn("◀", f"ub_list:{prev_page}"),
+                btn(f"{page + 1}/{total_pages}", "noop"),
+                btn("▶", f"ub_list:{next_page}"),
+            ]
+        )
+
+    rows.append([btn("Add Userbot", "ub_add", style=ButtonStyle.PRIMARY)])
+    rows.append([btn("Back", "m:set")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def userbot_detail_menu(
+    acc: dict[str, Any],
+    *,
+    is_valid: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Show name, masked phone, session status, Logout (DANGER), and Back."""
+    uid = int(acc["user_id"])
+    name = esc(str(acc.get("name") or uid))
+    is_owner = bool(acc.get("is_owner") or acc.get("role") == "main")
+    role_label = "👑 Owner Session" if is_owner else "Regular Userbot"
+    phone = esc(str(acc.get("phone_masked") or "Unknown"))
+    status_label = "Valid" if is_valid else "Invalid"
+    text = (
+        f"<b>Userbot Details</b>\n\n"
+        f"Name: <b>{name}</b> ({role_label})\n"
+        f"User ID: <code>{uid}</code>\n"
+        f"Phone: <code>{phone}</code>\n"
+        f"Session status: <b>{status_label}</b>"
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [btn("Logout", f"ub_logout:{uid}", style=ButtonStyle.DANGER)],
+            [btn("Back", "ub_list:0")],
+        ]
+    )
+    return text, markup
+
+
+def userbot_logout_confirm_menu(acc: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build Logout confirmation (with special owner warning when is_owner=True)."""
+    uid = int(acc["user_id"])
+    name = esc(str(acc.get("name") or uid))
+    is_owner = bool(acc.get("is_owner") or acc.get("role") == "main")
+    if is_owner:
+        text = (
+            f"<b>Log Out Owner Account?</b>\n\n"
+            f"Account: <b>{name}</b>\n\n"
+            "Promoting workers will stop working until you run Setup again.\n\n"
+            "Sure?"
+        )
+    else:
+        text = (
+            f"<b>Log Out Userbot?</b>\n\n"
+            f"Account: <b>{name}</b>\n\n"
+            "Sure? This will revoke the session on Telegram and delete it from storage."
+        )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"ub_logout_yes:{uid}", style=ButtonStyle.DANGER),
+                btn("No", f"ub:{uid}"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+# ------------------------------------------------------------------
+# Standalone /delete Command Menus
+# ------------------------------------------------------------------
+def delete_sender_menu() -> tuple[str, InlineKeyboardMarkup]:
+    """Ask 'Delete with?' at the start of /delete flow."""
+    text = "<b>Delete with?</b>\n\nChoose whether enabled worker bots or a Userbot account will delete messages."
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Bots", "del_sender:bots", style=ButtonStyle.PRIMARY),
+                btn("Userbot", "del_sender:userbot"),
+            ],
+            [btn("Cancel", "del_cancel", style=ButtonStyle.DANGER)],
+        ]
+    )
+    return text, markup
+
+
+def delete_userbots_menu(accounts: list[dict[str, Any]]) -> tuple[str, InlineKeyboardMarkup]:
+    """List logged-in userbot accounts for /delete selection."""
+    text = "<b>Select Userbot</b>\n\nChoose which logged-in userbot account will delete the messages:"
+    rows: list[list[Any]] = []
+    for acc in accounts:
+        uid = int(acc["user_id"])
+        name = str(acc.get("name") or uid)
+        prefix = "👑 " if (acc.get("is_owner") or acc.get("role") == "main") else ""
+        rows.append([btn(_truncate_label(f"{prefix}{name}"), f"del_acc:{uid}")])
+    rows.append([btn("Cancel", "del_cancel", style=ButtonStyle.DANGER)])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def delete_range_confirm_menu(
+    chat_title: str,
+    first_id: int,
+    last_id: int,
+    count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build final permanent confirmation for standalone /delete."""
+    text = (
+        f"<b>Confirm Delete</b>\n\n"
+        f"<code>{count}</code> message ids from <code>{first_id}</code> to <code>{last_id}</code> "
+        f"in <b>{esc(chat_title)}</b> will be permanently deleted."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Confirm", "del_yes", style=ButtonStyle.DANGER),
+                btn("Cancel", "del_cancel"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def delete_progress_cancel_markup() -> InlineKeyboardMarkup:
+    """Return [Cancel] (DANGER) markup for standalone delete progress messages."""
+    return InlineKeyboardMarkup([[btn("Cancel", "del_cancel", style=ButtonStyle.DANGER)]])

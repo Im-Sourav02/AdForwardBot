@@ -20,9 +20,14 @@ async def _has_job_failures(ctx: AppContext, job_id: str) -> bool:
 
 
 async def _ensure_source_delete_allowed(ctx: AppContext, query: CallbackQuery, job: dict[str, Any]) -> bool:
-    """Verify at least one worker or main/primary user session can delete in source channel."""
+    """Verify the sender configured for job has delete rights in source channel."""
     source_id = int(job["source"])
-    has_rights = await ctx.deletion.check_source_delete_permission(source_id)
+    has_rights = await ctx.deletion.check_source_delete_permission(
+        source_id,
+        sender=str(job.get("sender") or "bots"),
+        account_id=job.get("account_id"),
+        allow_owner_fallback=bool(job.get("is_restricted") or job.get("use_user_reader")),
+    )
     if has_rights:
         return True
     source_label = str(job.get("source_title") or source_id)

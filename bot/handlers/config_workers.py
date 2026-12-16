@@ -46,19 +46,19 @@ async def _clear_cfgw_state(ctx: AppContext, uid: int) -> None:
 
 
 async def _resolve_main_session(ctx: AppContext) -> Client | None:
-    """Return an active verified main user session client, or None if unavailable."""
-    main_session = ctx.user_sessions.get_main_session()
-    if main_session is not None:
+    """Return ONLY the verified owner session client (Settings > Setup), never falling back."""
+    owner_session = ctx.user_sessions.get_owner_session()
+    if owner_session is not None:
         try:
-            me = await with_flood_wait(main_session.get_me, method="get_me", bot_name="MainUser")
+            me = await with_flood_wait(owner_session.get_me, method="get_me", bot_name="OwnerUser")
             if me is not None:
-                return main_session
+                return owner_session
         except Exception:
             pass
 
-    main_acc = await ctx.db.get_main_account()
-    if main_acc is not None and await _verify_existing_main_session(ctx, main_acc):
-        return ctx.user_sessions.get_main_session()
+    owner_acc = await ctx.db.get_owner_account()
+    if owner_acc is not None and await _verify_existing_main_session(ctx, owner_acc):
+        return ctx.user_sessions.get_owner_session()
     return None
 
 
@@ -336,46 +336,48 @@ def register_config_workers_handlers(app: Client, ctx: AppContext) -> None:
         last_edit_ts = 0.0
         last_text = ""
 
-        for ch in channels:
-            cid = int(ch["channel_id"])
-            ch_title = str(ch.get("title") or cid)
-            for bot_doc in bots:
-                b_name = str(bot_doc.get("name") or f"Bot {bot_doc['bot_id']}")
-                ok, reason = await ctx.promoter.promote_bot_with_session(
-                    main_session,
-                    bot_doc,
-                    cid,
-                    privileges=CONFIG_WORKERS_PRIVILEGES,
-                    record_dest=False,
-                )
-                processed += 1
-                if ok:
-                    done_count += 1
-                else:
-                    failures.append(f"• {esc(b_name)} in {esc(ch_title)} (<code>{cid}</code>): {esc(reason or 'Failed')}")
+        async with ctx.promotion_guard():
+            for ch in channels:
+                cid = int(ch["channel_id"])
+                ch_title = str(ch.get("title") or cid)
+                for bot_doc in bots:
+                    b_name = str(bot_doc.get("name") or f"Bot {bot_doc['bot_id']}")
+                    ok, reason = await ctx.promoter.promote_bot_with_session(
+                        main_session,
+                        bot_doc,
+                        cid,
+                        privileges=CONFIG_WORKERS_PRIVILEGES,
+                        record_dest=False,
+                        session_role="owner",
+                    )
+                    processed += 1
+                    if ok:
+                        done_count += 1
+                    else:
+                        failures.append(f"• {esc(b_name)} in {esc(ch_title)} (<code>{cid}</code>): {esc(reason or 'Failed')}")
 
-                now = time.monotonic()
-                status_text = small_caps(
-                    f"<b>Configuring Workers</b>\n\nProgress: <code>{processed} / {total}</code>"
-                )
-                if status_text != last_text and (now - last_edit_ts >= edit_interval or processed == total):
-                    try:
-                        await with_flood_wait(
-                            lambda t=status_text: target_msg.edit_text(
-                                text=t,
-                                parse_mode=enums.ParseMode.HTML,
-                                link_preview_options=LinkPreviewOptions(is_disabled=True),
-                            ),
-                            method="edit_text",
-                            chat_id=int(target_msg.chat.id),
-                            bot_name="Manager",
-                        )
-                        last_edit_ts = now
-                        last_text = status_text
-                    except Exception:
-                        pass
+                    now = time.monotonic()
+                    status_text = small_caps(
+                        f"<b>Configuring Workers</b>\n\nProgress: <code>{processed} / {total}</code>"
+                    )
+                    if status_text != last_text and (now - last_edit_ts >= edit_interval or processed == total):
+                        try:
+                            await with_flood_wait(
+                                lambda t=status_text: target_msg.edit_text(
+                                    text=t,
+                                    parse_mode=enums.ParseMode.HTML,
+                                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                ),
+                                method="edit_text",
+                                chat_id=int(target_msg.chat.id),
+                                bot_name="Manager",
+                            )
+                            last_edit_ts = now
+                            last_text = status_text
+                        except Exception:
+                            pass
 
-                await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.5)
 
         lines = [f"<b>Config Workers Complete</b>\n\n<code>{done_count}</code> of <code>{total}</code> done"]
         if failures:

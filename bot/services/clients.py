@@ -115,6 +115,7 @@ class UserSessionPool:
         self.db = db
         self.cipher = cipher
         self._sessions: dict[int, Client] = {}
+        self._owner_user_id: int | None = None
         self._main_client: Client | None = None
         self._main_user_id: int | None = None
         self._env_operator: Client | None = None
@@ -122,7 +123,7 @@ class UserSessionPool:
         self._lock = asyncio.Lock()
 
     async def start_all(self) -> None:
-        """Start optional .env operator session, main session, and saved backup account sessions."""
+        """Start optional .env operator session, owner/userbot accounts, and backup accounts."""
         if self.config.user_session_string:
             try:
                 client = Client(
@@ -147,49 +148,23 @@ class UserSessionPool:
             uid = int(acc["user_id"])
             try:
                 session_str = self.cipher.decrypt(acc["session_enc"])
-                if acc.get("role") == "main":
-                    await self.set_main_session(uid, session_str)
+                if acc.get("is_owner") or acc.get("role") == "main":
+                    await self.set_owner_session(uid, session_str)
                 else:
                     await self.add_session(uid, session_str)
             except Exception as exc:
                 log.warning("Failed to start account session %s: %s", uid, redact_secrets(str(exc)))
 
-    async def set_main_session(self, user_id: int, session_string: str) -> Client:
-        """Start and register the main user session (Settings > Setup)."""
+    async def set_owner_session(self, user_id: int, session_string: str) -> Client:
+        """Start and register the unique owner userbot session (Settings > Setup)."""
+        uid = int(user_id)
         async with self._lock:
-            old_main = self._main_client
-            self._main_client = None
-            self._main_user_id = None
-            if old_main is not None:
-                await self._safe_stop(old_main)
-
-            client = Client(
-                name=f"main_user_{user_id}",
-                api_id=self.config.api_id,
-                api_hash=self.config.api_hash,
-                session_string=session_string,
-                in_memory=True,
-                no_updates=True,
-                sleep_threshold=0,
-            )
-            await with_flood_wait(client.start)
-            self._main_client = client
-            self._main_user_id = int(user_id)
-            return client
-
-    def get_main_session(self) -> Client | None:
-        """Return the active main user session (role='main'), or None."""
-        return self._main_client
-
-    async def add_session(self, user_id: int, session_string: str) -> Client:
-        """Start and register a logged-in user session client."""
-        async with self._lock:
-            existing = self._sessions.pop(int(user_id), None)
+            existing = self._sessions.pop(uid, None)
             if existing is not None:
                 await self._safe_stop(existing)
 
             client = Client(
-                name=f"user_{user_id}",
+                name=f"owner_user_{uid}",
                 api_id=self.config.api_id,
                 api_hash=self.config.api_hash,
                 session_string=session_string,
@@ -198,26 +173,86 @@ class UserSessionPool:
                 sleep_threshold=0,
             )
             await with_flood_wait(client.start)
-            self._sessions[int(user_id)] = client
+            self._sessions[uid] = client
+            self._owner_user_id = uid
+            self._main_client = client
+            self._main_user_id = uid
             return client
+
+    async def set_main_session(self, user_id: int, session_string: str) -> Client:
+        """Backward-compatible alias for set_owner_session()."""
+        return await self.set_owner_session(user_id, session_string)
+
+    def get_owner_session(self) -> Client | None:
+        """Return ONLY the owner session configured via Setup (never falls back to other accounts)."""
+        if self._owner_user_id is not None and self._owner_user_id in self._sessions:
+            return self._sessions[self._owner_user_id]
+        return self._main_client
+
+    def get_owner_user_id(self) -> int | None:
+        """Return the user_id of the active owner session, or None."""
+        if self._owner_user_id is not None and self._owner_user_id in self._sessions:
+            return self._owner_user_id
+        return self._main_user_id
+
+    def get_main_session(self) -> Client | None:
+        """Backward-compatible alias for get_owner_session()."""
+        return self.get_owner_session()
+
+    async def add_session(self, user_id: int, session_string: str) -> Client:
+        """Start and register a logged-in user session client."""
+        uid = int(user_id)
+        async with self._lock:
+            existing = self._sessions.pop(uid, None)
+            if existing is not None:
+                await self._safe_stop(existing)
+
+            client = Client(
+                name=f"user_{uid}",
+                api_id=self.config.api_id,
+                api_hash=self.config.api_hash,
+                session_string=session_string,
+                in_memory=True,
+                no_updates=True,
+                sleep_threshold=0,
+            )
+            await with_flood_wait(client.start)
+            self._sessions[uid] = client
+            return client
+
+    async def remove_session(self, user_id: int) -> None:
+        """Stop and unregister a user session client."""
+        uid = int(user_id)
+        async with self._lock:
+            client = self._sessions.pop(uid, None)
+            if self._owner_user_id == uid:
+                self._owner_user_id = None
+            if self._main_user_id == uid:
+                self._main_user_id = None
+                self._main_client = None
+        if client is not None:
+            await self._safe_stop(client)
 
     def get_session(self, user_id: int) -> Client | None:
         """Return the started Client for a saved account user_id."""
-        if int(user_id) in self._sessions:
-            return self._sessions[int(user_id)]
-        if self._main_client is not None and self._main_user_id == int(user_id):
+        uid = int(user_id)
+        if uid in self._sessions:
+            return self._sessions[uid]
+        if self._main_client is not None and self._main_user_id == uid:
             return self._main_client
-        if self._env_operator is not None and self._env_operator_id == int(user_id):
+        if self._env_operator is not None and self._env_operator_id == uid:
             return self._env_operator
         return None
 
     def all_sessions(self) -> list[Client]:
-        """Return all active user sessions (main/env operator first, then backup accounts)."""
+        """Return all active user sessions (owner/env operator first, then other accounts)."""
         out: list[Client] = []
         seen_ids: set[int] = set()
-        if self._main_client is not None and self._main_user_id is not None:
-            out.append(self._main_client)
-            seen_ids.add(self._main_user_id)
+        owner_client = self.get_owner_session()
+        owner_id = self.get_owner_user_id()
+        if owner_client is not None and owner_id is not None:
+            out.append(owner_client)
+            seen_ids.add(owner_id)
         if self._env_operator is not None and self._env_operator_id is not None and self._env_operator_id not in seen_ids:
             out.append(self._env_operator)
             seen_ids.add(self._env_operator_id)
@@ -228,9 +263,8 @@ class UserSessionPool:
         return out
 
     def get_primary_session(self) -> Client | None:
-        """Return the primary user session (main session if configured, else env/first backup)."""
-        sessions = self.all_sessions()
-        return sessions[0] if sessions else None
+        """Return the owner session if configured, else None (no cross-account fallback)."""
+        return self.get_owner_session()
 
     async def find_session_for_chat(self, chat_ref: int | str) -> tuple[Client, Any] | None:
         """Find the first active user session that can access chat_ref."""

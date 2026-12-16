@@ -73,7 +73,8 @@ class Config:
     worker_cooldown_seconds: int = 60
     worker_cooldown: int | None = None
     userbot_send_interval: float = 60.0
-    worker_lease_seconds: int = 30
+    worker_lease_seconds: int = 300
+    chunk_lease_seconds: int | None = None
     channel_create_delay_seconds: float = 45.0
     channel_create_interval: float | None = None
     channel_create_max_attempts: int = 5
@@ -84,6 +85,7 @@ class Config:
     restricted_delay_seconds: float = 2.0
     delete_batch_size: int = 100
     delete_batch_delay_seconds: float = 1.5
+    delete_rate_limit_seconds: float = 3.0
     callback_rate_limit_seconds: float = 0.4
     log_flush_interval_seconds: float = 3.0
     dest_rate_limit_seconds: float = 3.0
@@ -113,6 +115,12 @@ class Config:
         """Return configured channel creation interval in seconds (CHANNEL_CREATE_INTERVAL or fallback)."""
         val = self.channel_create_interval if self.channel_create_interval is not None else self.channel_create_delay_seconds
         return max(0.0, float(val))
+
+    @property
+    def effective_chunk_lease_seconds(self) -> int:
+        """Return configured chunk lease duration in seconds (CHUNK_LEASE_SECONDS or fallback)."""
+        val = self.chunk_lease_seconds if self.chunk_lease_seconds is not None else self.worker_lease_seconds
+        return max(1, int(val))
 
     @classmethod
     def from_env(cls, env_path: str | Path | None = None) -> Config:
@@ -145,6 +153,11 @@ class Config:
             if os.getenv("CHANNEL_CREATE_INTERVAL", "").strip()
             else _float_env("CHANNEL_CREATE_DELAY_SECONDS", 45.0)
         )
+        chunk_lease = (
+            _int_env("CHUNK_LEASE_SECONDS", 300)
+            if os.getenv("CHUNK_LEASE_SECONDS", "").strip()
+            else _int_env("WORKER_LEASE_SECONDS", 300)
+        )
 
         return cls(
             bot_token=_require_env("BOT_TOKEN"),
@@ -162,7 +175,8 @@ class Config:
             worker_cooldown_seconds=max(1, worker_cd),
             worker_cooldown=max(1, worker_cd),
             userbot_send_interval=max(0.0, _float_env("USERBOT_SEND_INTERVAL", 60.0)),
-            worker_lease_seconds=max(5, _int_env("WORKER_LEASE_SECONDS", 30)),
+            worker_lease_seconds=max(5, chunk_lease),
+            chunk_lease_seconds=max(5, chunk_lease),
             channel_create_delay_seconds=max(0.0, create_int),
             channel_create_interval=max(0.0, create_int),
             channel_create_max_attempts=max(1, _int_env("CHANNEL_CREATE_MAX_ATTEMPTS", 5)),
@@ -173,6 +187,7 @@ class Config:
             restricted_delay_seconds=max(0.5, _float_env("RESTRICTED_DELAY_SECONDS", 2.0)),
             delete_batch_size=max(1, min(100, _int_env("DELETE_BATCH_SIZE", 100))),
             delete_batch_delay_seconds=max(0.5, _float_env("DELETE_BATCH_DELAY_SECONDS", 1.5)),
+            delete_rate_limit_seconds=max(0.0, _float_env("DELETE_RATE_LIMIT_SECONDS", 3.0)),
             callback_rate_limit_seconds=max(0.0, _float_env("CALLBACK_RATE_LIMIT_SECONDS", 0.4)),
             log_flush_interval_seconds=max(3.0, _float_env("LOG_FLUSH_INTERVAL_SECONDS", 3.0)),
             dest_rate_limit_seconds=max(0.0, _float_env("DEST_RATE_LIMIT_SECONDS", 3.0)),

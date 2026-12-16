@@ -98,13 +98,15 @@ async def handle_bot_token_input(ctx: AppContext, message: Message, uid: int) ->
 
     try:
         await ctx.worker_pool.add_worker(int(bot_doc["bot_id"]), token)
-        promoted_ok, promoted_total = await ctx.promoter.promote_bot_everywhere(bot_doc)
+        async with ctx.promotion_guard():
+            promoted_ok, promoted_total = await ctx.promoter.promote_bot_everywhere(bot_doc)
         uname_str = f" (@{bot_doc['username']})" if bot_doc.get("username") else ""
-        promo_note = (
-            f"\nPromoted in <code>{promoted_ok}/{promoted_total}</code> saved destination(s)."
-            if promoted_total > 0
-            else ""
-        )
+        if promoted_total > 0 and ctx.user_sessions.get_owner_session() is None:
+            promo_note = "\nWorker promotions skipped: Run Setup first."
+        elif promoted_total > 0:
+            promo_note = f"\nPromoted in <code>{promoted_ok}/{promoted_total}</code> saved destination(s)."
+        else:
+            promo_note = ""
         markup = InlineKeyboardMarkup(
             [
                 [
@@ -280,7 +282,8 @@ def register_settings_handlers(app: Client, ctx: AppContext) -> None:
             return
 
         await ctx.worker_pool.remove_worker(bid)
-        revoked_ok, _ = await ctx.promoter.revoke_bot_everywhere(bot_doc)
+        async with ctx.promotion_guard():
+            revoked_ok, _ = await ctx.promoter.revoke_bot_everywhere(bot_doc)
         await ctx.db.delete_bot(bid)
 
         bots = await ctx.db.list_bots()

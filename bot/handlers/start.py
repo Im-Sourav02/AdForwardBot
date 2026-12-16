@@ -14,6 +14,7 @@ from bot.handlers.config_workers import handle_config_workers_input
 from bot.handlers.forward import handle_forward_link_input
 from bot.handlers.settings import handle_bot_token_input, handle_caption_input
 from bot.handlers.setup import handle_setup_input
+from bot.handlers.standalone_delete import handle_delete_input
 from bot.ui.menus import start_menu
 from bot.ui.sender import answer_ui, edit_ui, reply_ui
 
@@ -75,7 +76,7 @@ def register_start_and_router_handlers(app: Client, ctx: AppContext) -> None:
 
     # Check admin status on EVERY private message (even when idle) and route active flows.
     @app.on_message(
-        filters.private & ~filters.command(["start", "cancel", "stop", "forward"]),
+        filters.private & ~filters.command(["start", "cancel", "stop", "forward", "delete", "login", "logout"]),
         group=1,
     )
     async def on_private_input(_client: Client, message: Message) -> None:
@@ -94,7 +95,7 @@ def register_start_and_router_handlers(app: Client, ctx: AppContext) -> None:
             await handle_bot_token_input(ctx, message, uid)
         elif state.flow == "ADD_ADMIN_ID":
             await handle_admin_id_input(ctx, message, uid, state)
-        elif state.flow in ("SETUP_PHONE", "SETUP_CODE", "SETUP_2FA"):
+        elif state.flow in ("SETUP_PHONE", "SETUP_CODE", "SETUP_2FA", "LOGIN_PHONE", "LOGIN_CODE", "LOGIN_2FA"):
             await handle_setup_input(ctx, message, uid, state)
         elif state.flow == "CFGW_COLLECT":
             await handle_config_workers_input(ctx, message, uid, state)
@@ -102,3 +103,5 @@ def register_start_and_router_handlers(app: Client, ctx: AppContext) -> None:
             await handle_account_input(ctx, message, uid, state)
         elif state.flow in ("FORWARD_FIRST_LINK", "FORWARD_LAST_LINK"):
             await handle_forward_link_input(ctx, message, uid, state)
+        elif state.flow in ("DEL_FIRST_MSG", "DEL_LAST_MSG"):
+            await handle_delete_input(ctx, message, uid, state)

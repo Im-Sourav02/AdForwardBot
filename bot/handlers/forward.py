@@ -7,7 +7,6 @@ from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from bot.app import AppContext
 from bot.handlers.common import require_admin_callback, require_admin_message
-from bot.handlers.config_workers import _resolve_main_session
 from bot.services.forwarder import estimate_job_eta_seconds, format_duration
 from bot.state import UserFlowState
 from bot.ui.buttons import btn
@@ -21,11 +20,27 @@ from bot.ui.menus import (
     forward_restricted_switch_menu,
     forward_sender_menu,
     forward_start_menu,
+    forward_userbots_menu,
     start_menu,
 )
 from bot.ui.sender import answer_ui, edit_markup_ui, edit_ui, reply_ui
 from bot.utils.fonts import esc
 from bot.utils.links import parse_message_link
+
+
+async def _ensure_userbot_session_active(ctx: AppContext, acc_id: int) -> bool:
+    """Return True if account's Telegram session is active in UserSessionPool (re-hydrating if needed)."""
+    if ctx.user_sessions.get_session(acc_id) is not None:
+        return True
+    acc = await ctx.db.get_account(acc_id)
+    if acc is None:
+        return False
+    try:
+        sess_str = ctx.cipher.decrypt(acc["session_enc"])
+        await ctx.user_sessions.add_session(acc_id, sess_str)
+        return True
+    except Exception:
+        return False
 
 
 async def _compute_preview_eta_text(
@@ -68,6 +83,8 @@ async def handle_forward_link_input(
             "FORWARD_LAST_LINK",
             data={
                 "sender": sender,
+                "account_id": state.data.get("account_id"),
+                "account_name": state.data.get("account_name") or "",
                 "first_ref": parsed.chat_ref,
                 "first_id": parsed.message_id,
             },
@@ -86,13 +103,14 @@ async def handle_forward_link_input(
         first_id = int(state.data["first_id"])
         last_ref = parsed.chat_ref
         last_id = parsed.message_id
+        acc_id = state.data.get("account_id")
 
         try:
             src_id_1, src_title, src_uname_1, is_restricted, use_user_reader = (
-                await ctx.forwarder.inspect_source_details(first_ref)
+                await ctx.forwarder.inspect_source_details(first_ref, sender=sender, account_id=acc_id)
             )
             src_id_2, _, _src_uname_2, is_restricted_2, use_user_reader_2 = (
-                await ctx.forwarder.inspect_source_details(last_ref)
+                await ctx.forwarder.inspect_source_details(last_ref, sender=sender, account_id=acc_id)
             )
         except ValueError as exc:
             await reply_ui(message, esc(str(exc)))
@@ -142,6 +160,8 @@ async def handle_forward_link_input(
             "FORWARD_SELECT_CHANNELS",
             data={
                 "sender": sender,
+                "account_id": acc_id,
+                "account_name": state.data.get("account_name") or "",
                 "source": src_id_1,
                 "source_title": src_title,
                 "source_username": src_uname_1,
@@ -204,17 +224,23 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             await answer_ui(query, "Add at least one destination channel first.", show_alert=True)
             return
         if sender == "userbot":
-            main_session = await _resolve_main_session(ctx)
-            if main_session is None:
-                await answer_ui(query, "Run Setup first", show_alert=True)
+            userbots = await ctx.db.list_userbot_accounts()
+            if not userbots:
+                msg = "No userbot logged in. Use /login or Settings > Userbots."
+                await answer_ui(query, msg, show_alert=True)
                 await edit_ui(
                     query,
-                    "Run Setup first",
+                    msg,
                     reply_markup=InlineKeyboardMarkup([[btn("Back", "m:fwd")], [btn("Home", "m:home")]]),
                 )
                 return
+            await ctx.state.set(uid, "FORWARD_SELECT_ACCOUNT", data={"sender": "userbot"})
+            text, markup = forward_userbots_menu(userbots, cancel_cb="fw:x")
+            await edit_ui(query, text, reply_markup=markup)
+            await answer_ui(query)
+            return
 
-        await ctx.state.set(uid, "FORWARD_FIRST_LINK", data={"sender": sender})
+        await ctx.state.set(uid, "FORWARD_FIRST_LINK", data={"sender": "bots", "account_id": None, "account_name": ""})
         text, markup = cancel_flow_menu(
             "<b>Forward Setup</b>\n\n"
             "Send the <b>FIRST</b> message link from the source channel "
@@ -232,29 +258,70 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
         if state is None or "source" not in state.data:
             await answer_ui(query, "Forward setup expired.", show_alert=True)
             return
-        main_session = await _resolve_main_session(ctx)
-        if main_session is None:
-            await answer_ui(query, "Run Setup first", show_alert=True)
+        userbots = await ctx.db.list_userbot_accounts()
+        if not userbots:
+            msg = "No userbot logged in. Use /login or Settings > Userbots."
+            await answer_ui(query, msg, show_alert=True)
             await edit_ui(
                 query,
-                "Run Setup first",
+                msg,
                 reply_markup=InlineKeyboardMarkup([[btn("Cancel", "fw:x", style=ButtonStyle.DANGER)]]),
             )
             return
 
         state.data["sender"] = "userbot"
-        state.flow = "FORWARD_SELECT_CHANNELS"
-        state.data["selected_ids"] = set()
-        channels = await ctx.db.list_channels()
-        text, markup = forward_channels_menu(
-            source_title=state.data["source_title"],
-            first_id=state.data["first_id"],
-            last_id=state.data["last_id"],
-            channels=channels,
-            selected_ids=set(),
+        state.flow = "FORWARD_SWITCH_USERBOT_ACC"
+        text, markup = forward_userbots_menu(userbots, cancel_cb="fw:x")
+        await edit_ui(query, text, reply_markup=markup)
+        await answer_ui(query, "Select a Userbot account.")
+
+    @app.on_callback_query(filters.regex(r"^fw_acc:(-?\d+)$"))
+    async def cb_forward_pick_account(_client: Client, query: CallbackQuery) -> None:
+        uid = await require_admin_callback(ctx, query)
+        if uid is None:
+            return
+        state = await ctx.state.get(uid)
+        if state is None or state.flow not in ("FORWARD_SELECT_ACCOUNT", "FORWARD_SWITCH_USERBOT_ACC"):
+            await answer_ui(query, "Forward setup expired. Please start again.", show_alert=True)
+            return
+
+        acc_id = int(query.matches[0].group(1))
+        acc = await ctx.db.get_account(acc_id)
+        if acc is None or acc.get("role") not in ("userbot", "main"):
+            await answer_ui(query, "Userbot account not found.", show_alert=True)
+            return
+        if not await _ensure_userbot_session_active(ctx, acc_id):
+            await answer_ui(query, "Userbot session is invalid or offline.", show_alert=True)
+            return
+
+        acc_name = str(acc.get("name") or acc_id)
+        state.data["sender"] = "userbot"
+        state.data["account_id"] = acc_id
+        state.data["account_name"] = acc_name
+
+        if state.flow == "FORWARD_SWITCH_USERBOT_ACC":
+            state.flow = "FORWARD_SELECT_CHANNELS"
+            state.data["selected_ids"] = set()
+            channels = await ctx.db.list_channels()
+            text, markup = forward_channels_menu(
+                source_title=state.data["source_title"],
+                first_id=state.data["first_id"],
+                last_id=state.data["last_id"],
+                channels=channels,
+                selected_ids=set(),
+            )
+            await edit_ui(query, text, reply_markup=markup)
+            await answer_ui(query, f"Selected {acc_name}.")
+            return
+
+        state.flow = "FORWARD_FIRST_LINK"
+        text, markup = cancel_flow_menu(
+            f"<b>Forward Setup (Userbot: {esc(acc_name)})</b>\n\n"
+            "Send the <b>FIRST</b> message link from the source channel "
+            "(e.g. https://t.me/channel/1 or https://t.me/c/123456789/1)."
         )
         await edit_ui(query, text, reply_markup=markup)
-        await answer_ui(query, "Switched to Userbot.")
+        await answer_ui(query)
 
     @app.on_callback_query(filters.regex(r"^fw:ch:(-?\d+)$"))
     async def cb_forward_toggle_dest(_client: Client, query: CallbackQuery) -> None:
@@ -341,6 +408,7 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
                 is_restricted=bool(state.data.get("is_restricted")),
                 sender="userbot",
                 eta_text=eta_text,
+                account_name=str(state.data.get("account_name") or ""),
             )
             await edit_ui(query, text, reply_markup=markup)
             await answer_ui(query)
@@ -413,6 +481,7 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             is_restricted=bool(state.data.get("is_restricted")),
             sender=sender,
             eta_text=eta_text,
+            account_name=str(state.data.get("account_name") or ""),
         )
         await edit_ui(query, text, reply_markup=markup)
         await answer_ui(query)
@@ -452,11 +521,12 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
         use_user_reader = bool(data.get("use_user_reader"))
 
         if sender == "userbot":
-            if await _resolve_main_session(ctx) is None:
-                await answer_ui(query, "Run Setup first", show_alert=True)
+            acc_id = data.get("account_id")
+            if acc_id is None or not await _ensure_userbot_session_active(ctx, int(acc_id)):
+                await answer_ui(query, "No userbot logged in. Use /login or Settings > Userbots.", show_alert=True)
                 return
         elif is_restricted or use_user_reader:
-            if ctx.user_sessions.get_primary_session() is None:
+            if ctx.user_sessions.get_primary_session() is None and not ctx.user_sessions.all_sessions():
                 await answer_ui(
                     query,
                     "This source requires a logged-in user session. Add an account first.",
@@ -477,6 +547,7 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
                 return
 
         selected_ids = sorted(data.get("selected_ids") or [])
+        overlap_warning = await ctx.forwarder.get_overlap_warning(selected_ids)
         await ctx.state.clear(uid)
 
         job, started_now = await ctx.forwarder.enqueue_or_start_job(
@@ -492,10 +563,14 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             use_user_reader=use_user_reader,
             completion_chat_id=int(query.message.chat.id),
             sender=sender,
+            account_id=int(data["account_id"]) if data.get("account_id") is not None else None,
+            account_name=str(data.get("account_name") or ""),
         )
 
         if started_now:
             text, markup = ctx.forwarder.build_started_message(job)
+            if overlap_warning:
+                text = f"{text}\n\n{overlap_warning}"
             await edit_ui(query, text, reply_markup=markup)
             await ctx.db.set_job_start_message(
                 job["job_id"],
@@ -505,12 +580,14 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             await answer_ui(query, "Job started!")
         else:
             pos = int(job.get("position") or 1)
-            await edit_ui(
-                query,
+            q_text = (
                 f"<b>Added to Queue</b>\n\n"
                 f"Added to queue, position <code>{pos}</code>\n"
-                f"Job ID: <code>{job['job_id']}</code>",
+                f"Job ID: <code>{job['job_id']}</code>"
             )
+            if overlap_warning:
+                q_text = f"{q_text}\n\n{overlap_warning}"
+            await edit_ui(query, q_text)
             await answer_ui(query, f"Added to queue, position {pos}")
 
     @app.on_callback_query(filters.regex(r"^fw_cancel:([a-f0-9]+)$"))

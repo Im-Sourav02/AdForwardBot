@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from typing import AsyncIterator
 
 from pyrogram import Client
 
@@ -17,6 +19,7 @@ from bot.services.forwarder import ForwarderService
 from bot.services.logger import LogService
 from bot.services.promoter import PromoterService
 from bot.services.queue import ChannelQueueService
+from bot.services.standalone_delete import StandaloneDeleteService
 from bot.services.workers import WorkerEngine
 from bot.state import StateManager
 from bot.utils.rate_limit import UserRateLimiter
@@ -41,7 +44,22 @@ class AppContext:
     engine: WorkerEngine
     forwarder: ForwarderService
     deletion: DeletionService
+    standalone_delete: StandaloneDeleteService
     _status_watchers: dict[int, asyncio.Task[None]] = field(default_factory=dict)
+    _active_promotions: int = 0
+
+    def is_promotion_running(self) -> bool:
+        """Return True while any worker-admin promotion run is active."""
+        return self._active_promotions > 0
+
+    @asynccontextmanager
+    async def promotion_guard(self) -> AsyncIterator[None]:
+        """Track an active promotion run so owner logout is blocked cleanly."""
+        self._active_promotions += 1
+        try:
+            yield
+        finally:
+            self._active_promotions = max(0, self._active_promotions - 1)
 
     def register_account_status_watch(self, admin_uid: int, task: asyncio.Task[None]) -> None:
         """Track active 5s auto-refresh watcher for an admin user and cancel any previous one."""
@@ -106,6 +124,14 @@ class AppContext:
             user_sessions=user_sessions,
             logger_service=logger_service,
         )
+        standalone_delete = StandaloneDeleteService(
+            config=config,
+            db=db,
+            manager_client=manager,
+            worker_pool=worker_pool,
+            user_sessions=user_sessions,
+            logger_service=logger_service,
+        )
         return cls(
             config=config,
             db=db,
@@ -122,4 +148,5 @@ class AppContext:
             engine=engine,
             forwarder=forwarder,
             deletion=deletion,
+            standalone_delete=standalone_delete,
         )

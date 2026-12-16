@@ -65,6 +65,7 @@ class BackupService:
         self._pin_limiter = DestinationRateLimiter(config.pin_rate_limit_seconds if config else 3.0)
         self._turn_ptr = 0
         self._running = False
+        self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._wake_event = asyncio.Event()
         self._progress_event = asyncio.Event()
@@ -94,6 +95,7 @@ class BackupService:
     async def start(self) -> None:
         """Reset stuck mirror items and start the background worker-mirroring loop."""
         await self.db.reset_stuck_mirror_items()
+        self._stop_event.clear()
         self._running = True
         self._task = asyncio.create_task(self._mirror_loop(), name="backup_worker_mirror")
         self._wake_event.set()
@@ -101,6 +103,7 @@ class BackupService:
     async def stop(self) -> None:
         """Stop the background worker-mirroring loop cleanly."""
         self._running = False
+        self._stop_event.set()
         self._wake_event.set()
         self._progress_event.set()
         if self._task is not None:
@@ -304,7 +307,11 @@ class BackupService:
                         cd = cd.replace(tzinfo=timezone.utc)
                     rem = (cd - now).total_seconds()
                     if rem > 0:
-                        await asyncio.sleep(rem)
+                        try:
+                            await asyncio.wait_for(self._stop_event.wait(), timeout=rem)
+                            return None
+                        except asyncio.TimeoutError:
+                            pass
                 self._turn_ptr = (self._turn_ptr + 1) % len(enabled)
                 return bid, str(b.get("name") or f"Bot {bid}"), client
 
@@ -324,8 +331,12 @@ class BackupService:
                 if rem <= 0:
                     return bid, str(b.get("name") or f"Bot {bid}"), client
                 min_wait = rem if min_wait is None else min(min_wait, rem)
-            await asyncio.sleep(max(0.05, min_wait or 0.5))
-            if self._running is False and not self.worker_pool.list_client_ids():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=max(0.05, min_wait or 0.5))
+                return None
+            except asyncio.TimeoutError:
+                pass
+            if self._stop_event.is_set():
                 return None
 
     async def process_mirror_once(

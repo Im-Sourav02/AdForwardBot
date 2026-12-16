@@ -97,3 +97,24 @@ def extract_forwarded_channel(message: Any) -> tuple[int, str] | None:
         return cid, title
 
     return None
+
+
+def extract_forwarded_message_ref(message: Any) -> tuple[int, str, int] | None:
+    """Extract (chat_id, title, message_id) from a forwarded channel/group post, or None."""
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        msg_id = getattr(origin, "message_id", None) or getattr(message, "forward_from_message_id", None)
+        if chat is not None and getattr(chat, "id", None) is not None and msg_id is not None and int(msg_id) > 0:
+            cid = int(chat.id)
+            title = getattr(chat, "title", None) or str(cid)
+            return cid, title, int(msg_id)
+
+    fwd_chat = getattr(message, "forward_from_chat", None)
+    fwd_msg_id = getattr(message, "forward_from_message_id", None)
+    if fwd_chat is not None and getattr(fwd_chat, "id", None) is not None and fwd_msg_id is not None and int(fwd_msg_id) > 0:
+        cid = int(fwd_chat.id)
+        title = getattr(fwd_chat, "title", None) or str(cid)
+        return cid, title, int(fwd_msg_id)
+
+    return None

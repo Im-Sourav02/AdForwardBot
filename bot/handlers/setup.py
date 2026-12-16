@@ -102,9 +102,9 @@ async def _setup_timeout_watcher(
 
 
 async def _verify_existing_main_session(ctx: AppContext, main_acc: dict[str, Any]) -> bool:
-    """Verify an existing main account via get_me; returns True if still valid."""
+    """Verify an existing owner account via get_me; returns True if still valid."""
     uid = int(main_acc["user_id"])
-    existing = ctx.user_sessions.get_main_session()
+    existing = ctx.user_sessions.get_owner_session()
     if existing is not None:
         try:
             me = await with_flood_wait(existing.get_me)
@@ -133,7 +133,7 @@ async def _verify_existing_main_session(ctx: AppContext, main_acc: dict[str, Any
         if me is None:
             return False
         await tmp.stop()
-        await ctx.user_sessions.set_main_session(int(me.id), session_str)
+        await ctx.user_sessions.set_owner_session(int(me.id), session_str)
         return True
     except Exception:
         try:
@@ -170,6 +170,51 @@ async def _transition_to_promote_step(
         _track_prompt(state, int(sent.chat.id), int(sent.id))
 
 
+async def start_userbot_login_flow(
+    ctx: AppContext,
+    uid: int,
+    chat_id: int,
+    *,
+    edit_message: Any | None = None,
+) -> tuple[bool, str]:
+    """Start the shared phone -> spaced OTP -> 2FA login flow for a regular userbot (is_owner=False)."""
+    async with _SETUP_LOCK:
+        existing = await ctx.state.get(uid)
+        if existing is not None and existing.flow.startswith("SETUP_"):
+            return False, "A login or setup flow is already in progress."
+
+        nonce = uuid4().hex
+        timeout_s = float(ctx.config.setup_timeout_seconds)
+        timeout_task = asyncio.create_task(
+            _setup_timeout_watcher(ctx, uid, nonce, timeout_s),
+            name=f"userbot_login_timeout_{uid}",
+        )
+        state = await ctx.state.set(
+            uid,
+            "SETUP_PHONE",
+            data={
+                "nonce": nonce,
+                "expires_at": time.monotonic() + timeout_s,
+                "chat_id": int(chat_id),
+                "bot_msg_ids": [],
+                "timeout_task": timeout_task,
+                "login_mode": "userbot",
+            },
+        )
+
+    prompt_text, markup = setup_prompt_menu(
+        "<b>Add Userbot</b>\n\n"
+        "Send the phone number with country code (e.g. <code>+91XXXXXXXXXX</code>)."
+    )
+    if edit_message is not None:
+        await edit_ui(edit_message, prompt_text, reply_markup=markup)
+        _track_prompt(state, int(edit_message.chat.id), int(edit_message.id))
+    else:
+        sent = await send_ui(ctx.manager, chat_id, prompt_text, reply_markup=markup)
+        _track_prompt(state, int(sent.chat.id), int(sent.id))
+    return True, "ok"
+
+
 async def _finalize_main_login(
     ctx: AppContext,
     uid: int,
@@ -177,7 +222,7 @@ async def _finalize_main_login(
     state: UserFlowState,
     tmp: Client,
 ) -> None:
-    """Export, encrypt, and persist main session, then proceed to Step 6."""
+    """Export, encrypt, and persist owner or regular userbot session."""
     session_str = await tmp.export_session_string()
     me = await with_flood_wait(tmp.get_me)
     try:
@@ -190,6 +235,41 @@ async def _finalize_main_login(
     name = " ".join(p for p in [me.first_name, me.last_name] if p).strip() or f"User {account_id}"
     session_enc = ctx.cipher.encrypt(session_str)
     masked = state.data.get("phone_masked")
+    login_mode = str(state.data.get("login_mode") or "owner")
+
+    if login_mode == "userbot":
+        existing_acc = await ctx.db.get_account(account_id)
+        if existing_acc is not None and existing_acc.get("role") in ("userbot", "main"):
+            await _cleanup_setup_prompts(ctx, state)
+            await ctx.state.clear(uid)
+            markup = InlineKeyboardMarkup([[btn("Userbots", "ub_list:0", style=ButtonStyle.PRIMARY), btn("Home", "m:home")]])
+            await send_ui(
+                ctx.manager,
+                chat_id,
+                f"<b>Already Added</b>\n\nUserbot <b>{esc(name)}</b> (<code>{account_id}</code>) is already logged in.",
+                reply_markup=markup,
+            )
+            return
+
+        await ctx.db.upsert_userbot_account(
+            user_id=account_id,
+            name=name,
+            session_enc=session_enc,
+            username=me.username,
+            phone_masked=masked,
+            is_owner=False,
+        )
+        await ctx.user_sessions.add_session(account_id, session_str)
+        await _cleanup_setup_prompts(ctx, state)
+        await ctx.state.clear(uid)
+        markup = InlineKeyboardMarkup([[btn("Userbots", "ub_list:0", style=ButtonStyle.PRIMARY), btn("Home", "m:home")]])
+        await send_ui(
+            ctx.manager,
+            chat_id,
+            f"<b>Userbot Added</b>\n\nAccount: <b>{esc(name)}</b> (<code>{account_id}</code>)",
+            reply_markup=markup,
+        )
+        return
 
     await ctx.db.upsert_main_account(
         user_id=account_id,
@@ -198,7 +278,7 @@ async def _finalize_main_login(
         username=me.username,
         phone_masked=masked,
     )
-    await ctx.user_sessions.set_main_session(account_id, session_str)
+    await ctx.user_sessions.set_owner_session(account_id, session_str)
     await _transition_to_promote_step(ctx, uid, chat_id, state)
 
 
@@ -470,14 +550,15 @@ def register_setup_handlers(app: Client, ctx: AppContext) -> None:
                     "chat_id": int(query.message.chat.id),
                     "bot_msg_ids": [],
                     "timeout_task": timeout_task,
+                    "login_mode": "owner",
                 },
             )
 
         await answer_ui(query)
 
-        # Step 1: check if a valid main session already exists
-        main_acc = await ctx.db.get_main_account()
-        if main_acc is not None and await _verify_existing_main_session(ctx, main_acc):
+        # Step 1: check if a valid owner session already exists
+        owner_acc = await ctx.db.get_owner_account()
+        if owner_acc is not None and await _verify_existing_main_session(ctx, owner_acc):
             await _transition_to_promote_step(
                 ctx,
                 uid,
@@ -539,10 +620,12 @@ def register_setup_handlers(app: Client, ctx: AppContext) -> None:
 
         state = await ctx.state.get(uid)
         chat_id = int(query.message.chat.id)
+        is_ub_login = bool(state and state.data.get("login_mode") == "userbot")
         await _cleanup_setup_prompts(ctx, state)
         await ctx.state.clear(uid)
-        await answer_ui(query, "Setup cancelled.")
-        await send_ui(ctx.manager, chat_id, "Setup cancelled.")
+        msg = "Login cancelled." if is_ub_login else "Setup cancelled."
+        await answer_ui(query, msg)
+        await send_ui(ctx.manager, chat_id, msg)
 
     @app.on_callback_query(filters.regex(r"^setup_promote_no$"))
     async def cb_setup_promote_no(_client: Client, query: CallbackQuery) -> None:
@@ -574,15 +657,20 @@ def register_setup_handlers(app: Client, ctx: AppContext) -> None:
         await _cleanup_setup_prompts(ctx, state)
         await ctx.state.clear(uid)
 
-        main_session = ctx.user_sessions.get_main_session()
+        main_session = ctx.user_sessions.get_owner_session()
         if main_session is None:
-            main_acc = await ctx.db.get_main_account()
+            main_acc = await ctx.db.get_owner_account()
             if main_acc is not None and await _verify_existing_main_session(ctx, main_acc):
-                main_session = ctx.user_sessions.get_main_session()
+                main_session = ctx.user_sessions.get_owner_session()
 
         if main_session is None:
-            await answer_ui(query, "Main session unavailable.", show_alert=True)
-            await send_ui(ctx.manager, chat_id, "Main session unavailable. Run Setup again.")
+            await answer_ui(query, "Run Setup first", show_alert=True)
+            await send_ui(
+                ctx.manager,
+                chat_id,
+                "Run Setup first",
+                reply_markup=InlineKeyboardMarkup([[btn("Home", "m:home")]]),
+            )
             return
 
         bots = await ctx.db.list_bots(enabled_only=True)
@@ -611,38 +699,44 @@ def register_setup_handlers(app: Client, ctx: AppContext) -> None:
         last_edit_text = ""
         edit_interval = max(10.0, float(ctx.config.progress_edit_interval_seconds))
 
-        for ch in channels:
-            cid = int(ch["channel_id"])
-            ch_title = ch.get("title") or str(cid)
-            for bot_doc in bots:
-                b_name = bot_doc.get("name") or f"Bot {bot_doc['bot_id']}"
-                ok, reason = await ctx.promoter.promote_bot_with_session(main_session, bot_doc, cid)
-                processed += 1
-                if ok:
-                    done_count += 1
-                else:
-                    failures.append(f"• {esc(b_name)} in {esc(ch_title)}: {esc(reason or 'Failed')}")
+        async with ctx.promotion_guard():
+            for ch in channels:
+                cid = int(ch["channel_id"])
+                ch_title = ch.get("title") or str(cid)
+                for bot_doc in bots:
+                    b_name = bot_doc.get("name") or f"Bot {bot_doc['bot_id']}"
+                    ok, reason = await ctx.promoter.promote_bot_with_session(
+                        main_session,
+                        bot_doc,
+                        cid,
+                        session_role="owner",
+                    )
+                    processed += 1
+                    if ok:
+                        done_count += 1
+                    else:
+                        failures.append(f"• {esc(b_name)} in {esc(ch_title)}: {esc(reason or 'Failed')}")
 
-                now = time.monotonic()
-                rendered = small_caps(f"<b>Promoting Workers</b>\n\nProgress: <code>{processed} / {total}</code>")
-                if rendered != last_edit_text and (now - last_edit_ts >= edit_interval or processed == total):
-                    try:
-                        await with_flood_wait(
-                            lambda t=rendered: progress_msg.edit_text(
-                                text=t,
-                                parse_mode=enums.ParseMode.HTML,
-                                link_preview_options=LinkPreviewOptions(is_disabled=True),
-                            ),
-                            method="edit_text",
-                            chat_id=int(progress_msg.chat.id),
-                            bot_name="Manager",
-                        )
-                        last_edit_ts = now
-                        last_edit_text = rendered
-                    except Exception:
-                        pass
+                    now = time.monotonic()
+                    rendered = small_caps(f"<b>Promoting Workers</b>\n\nProgress: <code>{processed} / {total}</code>")
+                    if rendered != last_edit_text and (now - last_edit_ts >= edit_interval or processed == total):
+                        try:
+                            await with_flood_wait(
+                                lambda t=rendered: progress_msg.edit_text(
+                                    text=t,
+                                    parse_mode=enums.ParseMode.HTML,
+                                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                                ),
+                                method="edit_text",
+                                chat_id=int(progress_msg.chat.id),
+                                bot_name="Manager",
+                            )
+                            last_edit_ts = now
+                            last_edit_text = rendered
+                        except Exception:
+                            pass
 
-                await asyncio.sleep(0.5)
+                    await asyncio.sleep(0.5)
 
         lines = [f"<b>Worker Admin Setup Complete</b>\n\n<code>{done_count}</code> of <code>{total}</code> done"]
         if failures:

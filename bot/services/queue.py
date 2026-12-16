@@ -518,8 +518,9 @@ class ChannelQueueService:
             await self.db.set_channel_clone(dest_id, account_id, created_id)
             await self.db.mark_channel_queue_done(item_id, created_id)
 
-            # Promote all enabled worker bots with full channel rights in the new clone channel
+            # Promote all enabled worker bots using ONLY this backup account's OWN session
             enabled_bots = await self.db.list_bots(enabled_only=True)
+            clone_promote_error: str | None = None
             for bot_doc in enabled_bots:
                 ok, reason = await self.promoter.promote_bot_with_session(
                     client,
@@ -527,16 +528,36 @@ class ChannelQueueService:
                     created_id,
                     privileges=WORKER_PRIVILEGES,
                     record_dest=False,
+                    session_role="backup",
                 )
                 if not ok:
+                    reason_text = reason or "Backup account failed to promote worker in clone channel"
                     log.warning(
                         "Failed promoting worker %s in backup clone %s: %s",
                         bot_doc.get("bot_id"),
                         created_id,
-                        reason,
+                        reason_text,
                     )
+                    if clone_promote_error is None:
+                        clone_promote_error = reason_text
 
             done_after, total_after = await self.db.count_account_channel_queue(account_id)
+            if clone_promote_error is not None:
+                await self.db.upsert_account_task(
+                    account_id,
+                    "create_channels",
+                    state="error",
+                    done=done_after,
+                    total=total_after,
+                    current_channel=title,
+                    error_id="CLONE_PROMOTE_FAILED",
+                    error_text=clone_promote_error,
+                    now_text=f"Clone '{title}': {clone_promote_error}",
+                    resumable=True,
+                )
+                await self._notify_admins_account_error(account_id, acc_name, f"Clone '{title}': {clone_promote_error}")
+                return False
+
             await self.db.upsert_account_task(
                 account_id,
                 "create_channels",

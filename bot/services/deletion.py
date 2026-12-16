@@ -113,9 +113,21 @@ class DeletionService:
             source_msg_ids=source_msg_ids,
         )
 
-    async def check_source_delete_permission(self, source_id: int) -> bool:
-        """Verify whether any enabled worker OR main user session has delete rights in source_id."""
-        candidates = await self._source_delete_candidates()
+    async def check_source_delete_permission(
+        self,
+        source_id: int,
+        *,
+        sender: str = "bots",
+        account_id: int | None = None,
+        allow_owner_fallback: bool = False,
+    ) -> bool:
+        """Verify whether the deletion sender has delete rights in source_id."""
+        candidates = await self._source_delete_candidates(
+            source_id=source_id,
+            sender=sender,
+            account_id=account_id,
+            allow_owner_fallback=allow_owner_fallback,
+        )
         for client, label in candidates:
             try:
                 member = await with_flood_wait(
@@ -198,7 +210,12 @@ class DeletionService:
             src_ids = summary.source_msg_ids
             result.source_total = len(src_ids)
             if src_ids:
-                src_candidates = await self._source_delete_candidates(source_id=source_id)
+                src_candidates = await self._source_delete_candidates(
+                    source_id=source_id,
+                    sender=str(job.get("sender") or "bots"),
+                    account_id=job.get("account_id"),
+                    allow_owner_fallback=bool(job.get("is_restricted") or job.get("use_user_reader")),
+                )
                 processed_s = 0
                 await _maybe_edit(
                     f"<b>Deleting Source Messages</b>\n\nProgress: <code>0 / {len(src_ids)}</code> (0%)",
@@ -254,17 +271,33 @@ class DeletionService:
     async def _source_delete_candidates(
         self,
         source_id: int | None = None,
+        *,
+        sender: str = "bots",
+        account_id: int | None = None,
+        allow_owner_fallback: bool = False,
     ) -> list[tuple[Client, str]]:
-        """Return enabled worker bots first, then main user session (fallback)."""
+        """Return delete candidates strictly matching the sender chosen for deletion."""
         candidates: list[tuple[Client, str]] = []
+        if str(sender or "bots") == "userbot":
+            if account_id is not None:
+                sess = self.user_sessions.get_session(int(account_id))
+                if sess is not None:
+                    candidates.append((sess, f"Userbot {account_id}"))
+                return candidates
+            owner_sess = self.user_sessions.get_owner_session()
+            if owner_sess is not None:
+                candidates.append((owner_sess, "OwnerSession"))
+            return candidates
+
         bots = await self.db.list_bots(enabled_only=True)
         for b in bots:
             wc = self.worker_pool.get_client(int(b["bot_id"]))
             if wc is not None:
                 candidates.append((wc, b.get("name") or f"Bot {b['bot_id']}"))
-        main_sess = self.user_sessions.get_main_session() or self.user_sessions.get_primary_session()
-        if main_sess is not None:
-            candidates.append((main_sess, "MainSession"))
+        if allow_owner_fallback:
+            owner_sess = self.user_sessions.get_owner_session()
+            if owner_sess is not None:
+                candidates.append((owner_sess, "OwnerSession"))
         return candidates
 
     async def _clients_for_chat(
