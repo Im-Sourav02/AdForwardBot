@@ -57,7 +57,11 @@ async def _build_account_status_view(
         return None
 
     channels = await ctx.db.list_channels()
-    clone_count = sum(1 for c in channels if str(acc_id) in (c.get("clones") or {}))
+    clone_links = await ctx.db.list_clone_links(account_id=acc_id)
+    clone_count = max(
+        sum(1 for cl in clone_links if cl.get("state") != "unlinked"),
+        sum(1 for c in channels if str(acc_id) in (c.get("clones") or {})),
+    )
     blocked_reasons = [
         str((c.get("mirror_blocked") or {}).get(str(acc_id)))
         for c in channels
@@ -70,21 +74,31 @@ async def _build_account_status_view(
     mq_prog = await ctx.db.count_account_mirror_progress(acc_id)
     runtime_task = ctx.queue_service.get_runtime_task(acc_id)
 
+    # Also inspect active clone_links catch-up/error progress
+    cl_catching = [cl for cl in clone_links if cl.get("state") == "catching_up"]
+    cl_errors = [cl for cl in clone_links if cl.get("state") == "error" and cl.get("error_reason")]
+
     is_paused = bool(acc.get("paused", False))
     cq_state = (cq_task.get("state") if cq_task else None) or "idle"
     mq_state = (mq_task.get("state") if mq_task else None) or "idle"
     cq_err = cq_task.get("error_text") if (cq_task and cq_state == "error") else None
     mq_err = mq_task.get("error_text") if (mq_task and mq_state == "error") else None
+    cl_err_txt = str(cl_errors[0]["error_reason"]) if cl_errors else None
     blocked_reason = blocked_reasons[0] if blocked_reasons else mq_prog.get("blocked_reason")
     disable_resume = bool(cq_task and cq_state == "error" and not cq_task.get("resumable", True))
 
-    error_text = cq_err or mq_err or blocked_reason
+    error_text = cq_err or mq_err or blocked_reason or cl_err_txt
 
     if is_paused:
         state_label = "Paused"
-    elif cq_err or mq_err or blocked_reason:
+    elif cq_err or mq_err or blocked_reason or cl_err_txt:
         state_label = "Error"
-    elif (runtime_task is not None and not runtime_task.done()) or cq_state == "running" or mq_prog["has_active"]:
+    elif (
+        (runtime_task is not None and not runtime_task.done())
+        or cq_state == "running"
+        or mq_prog["has_active"]
+        or bool(cl_catching)
+    ):
         state_label = "Running"
     else:
         state_label = "Idle"
@@ -103,7 +117,13 @@ async def _build_account_status_view(
         elif cq_err:
             now_parts.append(cq_err)
 
-        if mq_prog["has_active"]:
+        if cl_catching:
+            c0 = cl_catching[0]
+            m_ch = c0.get("clone_title") or str(c0["clone_channel_id"])
+            c_cur = int(c0.get("cursor_main_id") or 0)
+            c_head = int(c0.get("head_main_id") or 0)
+            now_parts.append(f"Mirroring via workers to {m_ch}: {c_cur}/{c_head}")
+        elif mq_prog["has_active"]:
             m_ch = mq_prog.get("current_channel") or "clone"
             now_parts.append(
                 f"Mirroring via workers to {m_ch}: {mq_prog['done_msgs']}/{mq_prog['total_msgs']}"
@@ -112,8 +132,14 @@ async def _build_account_status_view(
             now_parts.append(mq_err)
         elif blocked_reason and blocked_reason not in now_parts:
             now_parts.append(blocked_reason)
+        elif cl_err_txt and cl_err_txt not in now_parts:
+            now_parts.append(cl_err_txt)
 
     now_line = "; ".join(now_parts) if now_parts else "Idle: all caught up"
+    bots_in_use_text: str | None = None
+    if hasattr(ctx.engine, "get_bots_in_use"):
+        in_use, healthy_total = await ctx.engine.get_bots_in_use(account_id=acc_id)
+        bots_in_use_text = f"{in_use}/{healthy_total}"
 
     return account_status_menu(
         acc,
@@ -123,6 +149,7 @@ async def _build_account_status_view(
         clone_count=clone_count,
         error_text=error_text,
         disable_resume=disable_resume,
+        bots_in_use_text=bots_in_use_text,
     )
 
 

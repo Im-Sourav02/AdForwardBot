@@ -110,15 +110,18 @@ class Database:
         self.accounts = db["accounts"]
         self.settings = db["settings"]
 
-        # Job-scoped collections
+        # Job-scoped & adaptive lane collections
         self.jobs = db["jobs"]
         self.chunks = db["chunks"]
+        self.lane_chunks = db["lane_chunks"]
         self.job_workers = db["job_workers"]
         self.logs = db["logs"]
         self.sent_log = db["sent_log"]
         self.channel_queue = db["channel_queue"]
         self.account_tasks = db["account_tasks"]
         self.mirror_queue = db["mirror_queue"]
+        self.clone_links = db["clone_links"]
+        self.chat_rates = db["chat_rates"]
 
     async def _retry(self, op_name: str, coro_factory: Callable[[], Awaitable[T]]) -> T:
         """Execute a Mongo operation through the central transient-error retry wrapper."""
@@ -172,6 +175,12 @@ class Database:
 
         await self.chunks.create_index([("job_id", ASCENDING), ("status", ASCENDING)])
         await self.chunks.create_index([("job_id", ASCENDING), ("chunk_index", ASCENDING)])
+        await self.lane_chunks.create_index(
+            [("job_id", ASCENDING), ("lane_id", ASCENDING), ("status", ASCENDING), ("from_id", ASCENDING)]
+        )
+        await self.clone_links.create_index([("account_id", ASCENDING)])
+        await self.clone_links.create_index([("clone_channel_id", ASCENDING)], unique=True)
+        await self.chat_rates.create_index([("chat_id", ASCENDING)], unique=True)
         await self.sent_log.create_index(
             [("job_id", ASCENDING), ("dest_id", ASCENDING), ("source_msg_id", ASCENDING)],
             unique=True,
@@ -449,12 +458,19 @@ class Database:
         )
 
     async def delete_channel(self, channel_id: int) -> None:
-        """Disconnect a destination channel from MongoDB and pending clone queues."""
+        """Disconnect a destination channel from MongoDB and unlink any backup clones."""
         cid = int(channel_id)
         await self.channels.delete_one({"channel_id": cid})
         await self.bots.update_many({}, {"$pull": {"admin_in": cid}})
         await self.channel_queue.delete_many(
             {"dest_channel_id": cid, "status": {"$in": ["pending", "failed"]}}
+        )
+        await self.lane_chunks.delete_many(
+            {"lane_group": "clone", "main_channel_id": cid, "status": "pending"}
+        )
+        await self.clone_links.update_many(
+            {"main_channel_id": cid},
+            {"$set": {"state": "unlinked", "updated_at": utcnow()}},
         )
 
     # ------------------------------------------------------------------
@@ -731,11 +747,16 @@ class Database:
         )
 
     async def delete_account_and_mappings(self, account_id: int) -> None:
-        """Delete backup account session, task records, and channel clone mappings (not TG channels)."""
+        """Delete backup account session, task records, clone links, and clone mappings (not TG channels)."""
         aid = int(account_id)
         await self._retry("delete_account_tasks", lambda: self.account_tasks.delete_many({"account_id": aid}))
         await self._retry("delete_account_cq", lambda: self.channel_queue.delete_many({"account_id": aid}))
         await self._retry("delete_account_mq", lambda: self.mirror_queue.delete_many({"account_id": aid}))
+        await self._retry(
+            "delete_account_clone_chunks",
+            lambda: self.lane_chunks.delete_many({"account_id": aid, "lane_group": "clone"}),
+        )
+        await self._retry("delete_account_clone_links", lambda: self.clone_links.delete_many({"account_id": aid}))
         await self._retry(
             "unset_channel_clones",
             lambda: self.channels.update_many(
@@ -939,6 +960,48 @@ class Database:
         await self.jobs.insert_one(job_doc)
         if chunk_docs:
             await self.chunks.insert_many(chunk_docs)
+
+        # Create per-destination MAIN lane chunks for adaptive worker distribution
+        if str(sender or "bots") == "bots" and not is_restricted and destinations:
+            ch_docs = await self.get_channels_by_ids(destinations)
+            ch_type_map = {int(c["channel_id"]): str(c.get("type") or "channel") for c in ch_docs}
+            lane_docs: list[dict[str, Any]] = []
+            for dest_id in destinations:
+                d_int = int(dest_id)
+                for c in chunk_docs:
+                    lane_docs.append(
+                        {
+                            "job_id": job_id,
+                            "lane_id": d_int,
+                            "lane_group": "main",
+                            "chat_type": ch_type_map.get(d_int, "channel"),
+                            "account_id": None,
+                            "main_channel_id": None,
+                            "mode": mode,
+                            "source": int(source),
+                            "source_title": source_title,
+                            "caption": caption,
+                            "auto_pin": bool(auto_pin),
+                            "chunk_index": int(c["chunk_index"]),
+                            "from_id": int(c["from_id"]),
+                            "to_id": int(c["to_id"]),
+                            "msg_ids": list(c["msg_ids"]),
+                            "status": "pending",
+                            "worker_id": None,
+                            "lease_until": None,
+                            "attempts": 0,
+                            "sent_msg_ids": [],
+                            "failed_msg_ids": [],
+                            "pin_ok": 0,
+                            "pin_failed": 0,
+                            "pin_error": None,
+                            "error": None,
+                            "created_at": now,
+                            "updated_at": now,
+                        }
+                    )
+            if lane_docs:
+                await self.lane_chunks.insert_many(lane_docs)
         return job_doc
 
     async def get_running_job(self, slot: str | None = None) -> dict[str, Any] | None:
@@ -1129,6 +1192,7 @@ class Database:
             return 0
         q_ids = [j["job_id"] for j in queued]
         await self._retry("clear_queued_chunks", lambda: self.chunks.delete_many({"job_id": {"$in": q_ids}}))
+        await self._retry("clear_queued_lane_chunks", lambda: self.lane_chunks.delete_many({"job_id": {"$in": q_ids}}))
         res = await self._retry(
             "clear_queued_jobs_del",
             lambda: self.jobs.delete_many({"job_id": {"$in": q_ids}, "status": "queued"}),
@@ -1161,6 +1225,13 @@ class Database:
         await self._retry(
             "cancel_pending_chunks",
             lambda: self.chunks.update_many(
+                {"job_id": job_id, "status": "pending"},
+                {"$set": {"status": "cancelled", "worker_id": None, "lease_until": None, "updated_at": now}},
+            ),
+        )
+        await self._retry(
+            "cancel_pending_lane_chunks",
+            lambda: self.lane_chunks.update_many(
                 {"job_id": job_id, "status": "pending"},
                 {"$set": {"status": "cancelled", "worker_id": None, "lease_until": None, "updated_at": now}},
             ),
@@ -1338,9 +1409,9 @@ class Database:
         if worker_id is not None:
             filt["worker_id"] = int(worker_id)
             filt["status"] = {"$in": ["claimed", "in_progress"]}
-        res = await self._retry(
+        res_doc = await self._retry(
             "complete_chunk",
-            lambda: self.chunks.update_one(
+            lambda: self.chunks.find_one_and_update(
                 filt,
                 {
                     "$set": {
@@ -1355,9 +1426,57 @@ class Database:
                         "updated_at": utcnow(),
                     }
                 },
+                return_document=ReturnDocument.AFTER,
             ),
         )
-        return bool(res.matched_count > 0)
+        if res_doc is None:
+            return False
+
+        # Keep synthesized MAIN lane_chunks synchronized when direct chunk helpers/tests update chunks
+        jid = res_doc.get("job_id")
+        cidx = res_doc.get("chunk_index")
+        if jid is not None and cidx is not None:
+            sent_by_dest = {int(s["dest_id"]): [int(m) for m in (s.get("msg_ids") or [])] for s in (sent or [])}
+            common_upd = {
+                "status": status,
+                "lease_until": None,
+                "error": error,
+                "failed_msg_ids": list(failed_msg_ids or []),
+                "pin_ok": int(pin_ok),
+                "pin_failed": int(pin_failed),
+                "pin_error": pin_error,
+                "updated_at": utcnow(),
+            }
+            if sent_by_dest:
+                for d_id, m_ids in sent_by_dest.items():
+                    await self._retry(
+                        "sync_lane_chunk_from_complete_chunk",
+                        lambda did=d_id, mids=m_ids: self.lane_chunks.update_many(
+                            {"job_id": jid, "chunk_index": int(cidx), "lane_group": "main", "lane_id": did},
+                            {"$set": {**common_upd, "sent_msg_ids": mids}},
+                        ),
+                    )
+                await self._retry(
+                    "sync_other_lane_chunks_from_complete_chunk",
+                    lambda: self.lane_chunks.update_many(
+                        {
+                            "job_id": jid,
+                            "chunk_index": int(cidx),
+                            "lane_group": "main",
+                            "lane_id": {"$nin": list(sent_by_dest.keys())},
+                        },
+                        {"$set": common_upd},
+                    ),
+                )
+            else:
+                await self._retry(
+                    "sync_all_lane_chunks_from_complete_chunk",
+                    lambda: self.lane_chunks.update_many(
+                        {"job_id": jid, "chunk_index": int(cidx), "lane_group": "main"},
+                        {"$set": common_upd},
+                    ),
+                )
+        return True
 
     async def release_chunk_to_pending(
         self,
@@ -1455,8 +1574,9 @@ class Database:
         return len(reclaimed)
 
     async def reset_inflight_chunks_for_recovery(self, job_id: str) -> int:
-        """Reset all claimed/in_progress chunks of an interrupted job back to pending on startup."""
-        res = await self._retry(
+        """Reset all claimed/in_progress chunks (and lane_chunks) of an interrupted job back to pending."""
+        now = utcnow()
+        res1 = await self._retry(
             "reset_inflight_chunks_for_recovery",
             lambda: self.chunks.update_many(
                 {"job_id": job_id, "status": {"$in": ["claimed", "in_progress"]}},
@@ -1465,12 +1585,26 @@ class Database:
                         "status": "pending",
                         "worker_id": None,
                         "lease_until": None,
-                        "updated_at": utcnow(),
+                        "updated_at": now,
                     }
                 },
             ),
         )
-        return int(res.modified_count)
+        res2 = await self._retry(
+            "reset_inflight_lane_chunks_for_recovery",
+            lambda: self.lane_chunks.update_many(
+                {"job_id": job_id, "status": {"$in": ["claimed", "in_progress"]}},
+                {
+                    "$set": {
+                        "status": "pending",
+                        "worker_id": None,
+                        "lease_until": None,
+                        "updated_at": now,
+                    }
+                },
+            ),
+        )
+        return int(res1.modified_count) + int(res2.modified_count)
 
     async def reserve_sent_log(
         self,
@@ -1511,8 +1645,15 @@ class Database:
         )
 
     async def get_job_chunk_counts(self, job_id: str) -> dict[str, int]:
-        """Return counts of pending, claimed/in_progress, done, failed, and cancelled chunks for a job."""
-        docs = await self._retry(
+        """Return counts of pending, claimed/in_progress, done, failed, and cancelled chunks."""
+        lane_docs = await self._retry(
+            "get_job_lane_chunk_counts",
+            lambda: self.lane_chunks.find(
+                {"job_id": job_id, "lane_group": "main"},
+                {"status": 1, "failed_msg_ids": 1},
+            ).to_list(length=None),
+        )
+        docs = lane_docs if lane_docs else await self._retry(
             "get_job_chunk_counts",
             lambda: self.chunks.find(
                 {"job_id": job_id},
@@ -1540,11 +1681,86 @@ class Database:
         return counts
 
     async def get_job_chunks(self, job_id: str) -> list[dict[str, Any]]:
-        """Return all chunks for a job ordered by chunk_index."""
-        return await self._retry(
-            "get_job_chunks",
+        """Return chunk views for a job (synthesizing from lane_chunks when lane_chunks exist)."""
+        lane_docs = await self._retry(
+            "get_job_lane_chunks",
+            lambda: self.lane_chunks.find({"job_id": job_id, "lane_group": "main"})
+            .sort([("chunk_index", ASCENDING), ("lane_id", ASCENDING)])
+            .to_list(length=None),
+        )
+        if not lane_docs:
+            return await self._retry(
+                "get_job_chunks",
+                lambda: self.chunks.find({"job_id": job_id}).sort("chunk_index", ASCENDING).to_list(length=None),
+            )
+        # Aggregate lane_chunks per chunk_index into canonical chunk format for UI/Delete compatibility
+        base_chunks = await self._retry(
+            "get_job_base_chunks",
             lambda: self.chunks.find({"job_id": job_id}).sort("chunk_index", ASCENDING).to_list(length=None),
         )
+        by_idx: dict[int, list[dict[str, Any]]] = {}
+        for lc in lane_docs:
+            by_idx.setdefault(int(lc.get("chunk_index", 0)), []).append(lc)
+
+        out: list[dict[str, Any]] = []
+        for bc in base_chunks:
+            cidx = int(bc.get("chunk_index", 0))
+            lcs = by_idx.get(cidx) or []
+            if not lcs:
+                out.append(bc)
+                continue
+            clones_by_dest = {
+                int(s["dest_id"]): list(s.get("clones") or [])
+                for s in (bc.get("sent") or [])
+                if "dest_id" in s
+            }
+            sent_list = [
+                {
+                    "dest_id": int(l["lane_id"]),
+                    "msg_ids": [int(m) for m in (l.get("sent_msg_ids") or [])],
+                    "clones": clones_by_dest.get(int(l["lane_id"]), []),
+                }
+                for l in lcs
+                if l.get("sent_msg_ids")
+            ]
+            statuses = [l.get("status", "pending") for l in lcs]
+            if all(s == "done" for s in statuses):
+                agg_status = "done"
+            elif any(s == "claimed" for s in statuses):
+                agg_status = "claimed"
+            elif any(s == "pending" for s in statuses):
+                agg_status = "pending"
+            elif any(s == "failed" for s in statuses) and not sent_list:
+                agg_status = "failed"
+            elif all(s == "cancelled" for s in statuses):
+                agg_status = "cancelled"
+            else:
+                agg_status = "done" if sent_list else statuses[0]
+
+            failed_ids = sorted({int(m) for l in lcs for m in (l.get("failed_msg_ids") or [])})
+            pin_ok = sum(int(l.get("pin_ok") or 0) for l in lcs)
+            pin_failed = sum(int(l.get("pin_failed") or 0) for l in lcs)
+            pin_err = next((l.get("pin_error") for l in lcs if l.get("pin_error")), None)
+            err = next((l.get("error") for l in lcs if l.get("error")), None)
+            out.append(
+                {
+                    "_id": bc["_id"],
+                    "job_id": job_id,
+                    "chunk_index": cidx,
+                    "from_id": bc.get("from_id"),
+                    "to_id": bc.get("to_id"),
+                    "msg_ids": list(bc.get("msg_ids") or []),
+                    "status": agg_status,
+                    "worker_id": lcs[0].get("worker_id"),
+                    "sent": sent_list,
+                    "failed_msg_ids": failed_ids,
+                    "pin_ok": pin_ok,
+                    "pin_failed": pin_failed,
+                    "pin_error": pin_err,
+                    "error": err,
+                }
+            )
+        return out
 
     async def get_completed_source_msg_ids(self, job_id: str) -> list[int]:
         """Return original source message IDs whose chunks completed for ALL destinations."""
@@ -1579,27 +1795,26 @@ class Database:
         return total
 
     async def prepare_retry_failed_chunks(self, job_id: str) -> int:
-        """Reset failed or partially-failed chunks to pending for retry without duplicating sent ones."""
-        chunks = await self.chunks.find(
+        """Reset failed or partially-failed chunks and lane_chunks to pending for retry."""
+        now = utcnow()
+        lane_docs = await self.lane_chunks.find(
             {
                 "job_id": job_id,
-                "$or": [
-                    {"status": "failed"},
-                    {"failed_msg_ids.0": {"$exists": True}},
-                ],
+                "$or": [{"status": "failed"}, {"failed_msg_ids.0": {"$exists": True}}],
             }
         ).to_list(length=None)
-        requeued = 0
-        now = utcnow()
-        for ch in chunks:
-            retry_ids = ch.get("failed_msg_ids") or ch.get("msg_ids") or []
+        lane_indices: set[int] = set()
+        for lc in lane_docs:
+            retry_ids = lc.get("failed_msg_ids") or lc.get("msg_ids") or []
             if not retry_ids:
                 continue
-            await self.chunks.update_one(
-                {"_id": ch["_id"]},
+            await self.lane_chunks.update_one(
+                {"_id": lc["_id"]},
                 {
                     "$set": {
                         "msg_ids": list(retry_ids),
+                        "from_id": int(min(retry_ids)),
+                        "to_id": int(max(retry_ids)),
                         "failed_msg_ids": [],
                         "status": "pending",
                         "worker_id": None,
@@ -1610,7 +1825,42 @@ class Database:
                     }
                 },
             )
-            requeued += 1
+            lane_indices.add(int(lc.get("chunk_index", 0)))
+
+        chunks = await self.chunks.find(
+            {
+                "job_id": job_id,
+                "$or": [
+                    {"status": "failed"},
+                    {"failed_msg_ids.0": {"$exists": True}},
+                ],
+            }
+        ).to_list(length=None)
+        chunk_requeued = 0
+        for ch in chunks:
+            retry_ids = ch.get("failed_msg_ids") or ch.get("msg_ids") or []
+            if not retry_ids:
+                continue
+            await self.chunks.update_one(
+                {"_id": ch["_id"]},
+                {
+                    "$set": {
+                        "msg_ids": list(retry_ids),
+                        "from_id": int(min(retry_ids)),
+                        "to_id": int(max(retry_ids)),
+                        "failed_msg_ids": [],
+                        "status": "pending",
+                        "worker_id": None,
+                        "lease_until": None,
+                        "attempts": 0,
+                        "error": None,
+                        "updated_at": now,
+                    }
+                },
+            )
+            chunk_requeued += 1
+
+        requeued = len(lane_indices) if lane_indices else chunk_requeued
         if requeued > 0:
             await self.jobs.update_one(
                 {"job_id": job_id},
@@ -1619,8 +1869,9 @@ class Database:
         return requeued
 
     async def delete_job_details(self, job_id: str) -> None:
-        """Delete job-scoped records ONLY: chunks, logs, sent_log, job_workers, jobs."""
+        """Delete job-scoped records ONLY: chunks, lane_chunks, logs, sent_log, job_workers, jobs."""
         await self.chunks.delete_many({"job_id": job_id})
+        await self.lane_chunks.delete_many({"job_id": job_id})
         await self.logs.delete_many({"job_id": job_id})
         await self.sent_log.delete_many({"job_id": job_id})
         await self.job_workers.delete_many({"job_id": job_id})
@@ -2149,3 +2400,552 @@ class Database:
     async def count_pending_channel_queue(self) -> int:
         """Count pending or creating channel queue tasks."""
         return await self.channel_queue.count_documents({"status": {"$in": ["pending", "creating"]}})
+
+    # ------------------------------------------------------------------
+    # Adaptive Chat Rates (chat_rates)
+    # ------------------------------------------------------------------
+    async def get_chat_rate(self, chat_id: int) -> float | None:
+        """Return learned send rate (msg/s) for chat_id, or None."""
+        doc = await self._retry(
+            "get_chat_rate",
+            lambda: self.chat_rates.find_one({"chat_id": int(chat_id)}),
+        )
+        if doc is None or doc.get("rate") is None:
+            return None
+        return float(doc["rate"])
+
+    async def set_chat_rate(self, chat_id: int, rate: float) -> None:
+        """Persist learned adaptive rate for chat_id in chat_rates."""
+        await self._retry(
+            "set_chat_rate",
+            lambda: self.chat_rates.update_one(
+                {"chat_id": int(chat_id)},
+                {"$set": {"chat_id": int(chat_id), "rate": float(rate), "updated_at": utcnow()}},
+                upsert=True,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Per-Lane Work Chunks (lane_chunks)
+    # ------------------------------------------------------------------
+    async def claim_next_pending_lane_chunk(
+        self,
+        lane_id: int,
+        worker_id: int,
+        *,
+        job_id: str | None = None,
+        lane_group: str | None = None,
+        lease_seconds: int = 300,
+    ) -> dict[str, Any] | None:
+        """Atomically claim lowest-from_id pending lane chunk for (lane_id, worker_id)."""
+        now = utcnow()
+        query: dict[str, Any] = {"lane_id": int(lane_id), "status": "pending"}
+        if job_id is not None:
+            query["job_id"] = job_id
+        if lane_group is not None:
+            query["lane_group"] = lane_group
+
+        doc = await self._retry(
+            "claim_next_pending_lane_chunk",
+            lambda: self.lane_chunks.find_one_and_update(
+                query,
+                {
+                    "$set": {
+                        "status": "claimed",
+                        "worker_id": int(worker_id),
+                        "lease_until": now + timedelta(seconds=lease_seconds),
+                        "updated_at": now,
+                    },
+                    "$inc": {"attempts": 1},
+                },
+                sort=[("from_id", ASCENDING)],
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+        if doc is not None:
+            log.info(
+                "[lane_chunk_claimed] job=%s lane=%s group=%s worker=%s range=%s-%s attempt=%s",
+                doc.get("job_id"),
+                int(lane_id),
+                doc.get("lane_group"),
+                int(worker_id),
+                doc.get("from_id"),
+                doc.get("to_id"),
+                doc.get("attempts"),
+            )
+        return doc
+
+    async def renew_lane_chunk_lease(
+        self,
+        chunk_id: Any,
+        worker_id: int,
+        lease_seconds: int = 300,
+    ) -> bool:
+        """Renew lease_until with fenced ownership check on lane_chunks."""
+        res = await self._retry(
+            "renew_lane_chunk_lease",
+            lambda: self.lane_chunks.update_one(
+                {"_id": chunk_id, "worker_id": int(worker_id), "status": "claimed"},
+                {"$set": {"lease_until": utcnow() + timedelta(seconds=lease_seconds), "updated_at": utcnow()}},
+            ),
+        )
+        return bool(res.matched_count > 0)
+
+    async def save_partial_and_release_lane_chunk(
+        self,
+        chunk_id: Any,
+        worker_id: int,
+        *,
+        sent_msg_ids: list[int],
+        remaining_msg_ids: list[int],
+        error: str | None = None,
+        sent_pairs: list[dict[str, int]] | None = None,
+    ) -> bool:
+        """Persist per-message progress on FloodWait and release remaining range to pending."""
+        if not remaining_msg_ids:
+            return await self.complete_lane_chunk(
+                chunk_id,
+                worker_id=worker_id,
+                sent_msg_ids=sent_msg_ids,
+                failed_msg_ids=[],
+                error=None,
+                sent_pairs=sent_pairs,
+            )
+        update_doc: dict[str, Any] = {
+            "$set": {
+                "status": "pending",
+                "worker_id": None,
+                "lease_until": None,
+                "msg_ids": [int(m) for m in remaining_msg_ids],
+                "from_id": int(min(remaining_msg_ids)),
+                "to_id": int(max(remaining_msg_ids)),
+                "error": error,
+                "updated_at": utcnow(),
+            }
+        }
+        push_doc: dict[str, Any] = {}
+        if sent_msg_ids:
+            push_doc["sent_msg_ids"] = {"$each": [int(m) for m in sent_msg_ids]}
+        if sent_pairs:
+            push_doc["sent_pairs"] = {"$each": sent_pairs}
+        if push_doc:
+            update_doc["$push"] = push_doc
+        res = await self._retry(
+            "save_partial_and_release_lane_chunk",
+            lambda: self.lane_chunks.update_one(
+                {"_id": chunk_id, "worker_id": int(worker_id), "status": "claimed"},
+                update_doc,
+            ),
+        )
+        return bool(res.matched_count > 0)
+
+    async def complete_lane_chunk(
+        self,
+        chunk_id: Any,
+        *,
+        worker_id: int,
+        sent_msg_ids: list[int],
+        failed_msg_ids: list[int],
+        error: str | None = None,
+        mark_failed: bool = False,
+        pin_ok: int = 0,
+        pin_failed: int = 0,
+        pin_error: str | None = None,
+        sent_pairs: list[dict[str, int]] | None = None,
+    ) -> bool:
+        """Atomically complete a claimed lane_chunk (fenced on worker_id & status='claimed')."""
+        status = "failed" if mark_failed else "done"
+        set_doc: dict[str, Any] = {
+            "status": status,
+            "lease_until": None,
+            "failed_msg_ids": [int(m) for m in failed_msg_ids],
+            "error": error,
+            "updated_at": utcnow(),
+        }
+        if pin_ok:
+            set_doc["pin_ok"] = int(pin_ok)
+        if pin_failed:
+            set_doc["pin_failed"] = int(pin_failed)
+        if pin_error is not None:
+            set_doc["pin_error"] = pin_error
+        update_doc: dict[str, Any] = {"$set": set_doc}
+        push_doc: dict[str, Any] = {}
+        if sent_msg_ids:
+            push_doc["sent_msg_ids"] = {"$each": [int(m) for m in sent_msg_ids]}
+        if sent_pairs:
+            push_doc["sent_pairs"] = {"$each": sent_pairs}
+        if push_doc:
+            update_doc["$push"] = push_doc
+        res = await self._retry(
+            "complete_lane_chunk",
+            lambda: self.lane_chunks.update_one(
+                {"_id": chunk_id, "worker_id": int(worker_id), "status": "claimed"},
+                update_doc,
+            ),
+        )
+        return bool(res.matched_count > 0)
+
+    async def release_lane_chunk_to_pending(
+        self,
+        chunk_id: Any,
+        *,
+        worker_id: int | None = None,
+        error: str | None = None,
+    ) -> bool:
+        """Release a claimed lane chunk back to pending (fenced when worker_id given)."""
+        filt: dict[str, Any] = {"_id": chunk_id}
+        if worker_id is not None:
+            filt["worker_id"] = int(worker_id)
+            filt["status"] = "claimed"
+        upd: dict[str, Any] = {
+            "status": "pending",
+            "worker_id": None,
+            "lease_until": None,
+            "updated_at": utcnow(),
+        }
+        if error is not None:
+            upd["error"] = error
+        res = await self._retry(
+            "release_lane_chunk_to_pending",
+            lambda: self.lane_chunks.update_one(filt, {"$set": upd}),
+        )
+        return bool(res.matched_count > 0)
+
+    async def reclaim_expired_lane_leases(self) -> int:
+        """Reclaim any claimed lane_chunks whose lease_until has expired."""
+        now = utcnow()
+        expired = await self._retry(
+            "find_expired_lane_leases",
+            lambda: self.lane_chunks.find(
+                {"status": "claimed", "lease_until": {"$lt": now}}
+            ).to_list(length=None),
+        )
+        count = 0
+        for ch in expired:
+            updated = await self._retry(
+                "reclaim_one_lane_lease",
+                lambda cid=ch["_id"]: self.lane_chunks.find_one_and_update(
+                    {"_id": cid, "status": "claimed", "lease_until": {"$lt": utcnow()}},
+                    {
+                        "$set": {
+                            "status": "pending",
+                            "worker_id": None,
+                            "lease_until": None,
+                            "updated_at": utcnow(),
+                        }
+                    },
+                    return_document=ReturnDocument.AFTER,
+                ),
+            )
+            if updated is not None:
+                count += 1
+                log.warning(
+                    "[lane_lease_expired] job=%s lane=%s worker=%s range=%s-%s",
+                    ch.get("job_id"),
+                    ch.get("lane_id"),
+                    ch.get("worker_id"),
+                    ch.get("from_id"),
+                    ch.get("to_id"),
+                )
+        return count
+
+    async def list_active_lane_snapshots(self, running_main_job_ids: set[str]) -> list[dict[str, Any]]:
+        """Aggregate active pending/claimed lane workloads across MAIN and CLONE groups."""
+        docs = await self._retry(
+            "list_active_lane_chunks",
+            lambda: self.lane_chunks.find({"status": {"$in": ["pending", "claimed"]}}).to_list(length=None),
+        )
+        grouped: dict[tuple[str, int, str], dict[str, Any]] = {}
+        for d in docs:
+            group = str(d.get("lane_group") or "main")
+            jid = str(d["job_id"])
+            if group == "main" and jid not in running_main_job_ids:
+                continue
+            lid = int(d["lane_id"])
+            key = (group, lid, jid) if group == "main" else (group, lid, "__clone__")
+            entry = grouped.get(key)
+            if entry is None:
+                entry = {
+                    "lane_id": lid,
+                    "lane_group": group,
+                    "job_id": jid,
+                    "mode": str(d.get("mode") or ("ordered" if group == "clone" else "fast")),
+                    "chat_type": str(d.get("chat_type") or "channel"),
+                    "backlog_chunks": 0,
+                    "claimed_chunks": 0,
+                    "busy_bots": set(),
+                    "account_id": d.get("account_id"),
+                    "main_channel_id": d.get("main_channel_id"),
+                }
+                grouped[key] = entry
+            if d.get("status") == "pending":
+                entry["backlog_chunks"] += 1
+            elif d.get("status") == "claimed":
+                entry["claimed_chunks"] += 1
+                if d.get("worker_id") is not None:
+                    entry["busy_bots"].add(int(d["worker_id"]))
+        return list(grouped.values())
+
+    async def enqueue_clone_lane_chunks(
+        self,
+        *,
+        clone_channel_id: int,
+        main_channel_id: int,
+        account_id: int,
+        main_title: str,
+        start_id: int,
+        end_id: int,
+        chunk_size: int = 10,
+        auto_pin: bool = False,
+    ) -> int:
+        """Generate ordered ascending lane_chunks from main -> clone preserving contiguous order."""
+        if end_id < start_id:
+            return 0
+        existing = await self._retry(
+            "find_existing_clone_chunks",
+            lambda: self.lane_chunks.find(
+                {
+                    "lane_group": "clone",
+                    "lane_id": int(clone_channel_id),
+                    "status": {"$in": ["pending", "claimed"]},
+                },
+                {"from_id": 1, "to_id": 1},
+            ).to_list(length=None),
+        )
+        max_queued_to = max((int(e["to_id"]) for e in existing), default=start_id - 1)
+        gen_start = max(int(start_id), max_queued_to + 1)
+        if gen_start > end_id:
+            return 0
+
+        now = utcnow()
+        docs: list[dict[str, Any]] = []
+        base_job_id = f"cl_{abs(int(clone_channel_id))}"
+        ch_doc = await self.get_channel(int(main_channel_id))
+        chat_type = str((ch_doc.get("type") if ch_doc else None) or "channel")
+        idx = 0
+        for s in range(gen_start, int(end_id) + 1, max(1, int(chunk_size))):
+            e = min(s + max(1, int(chunk_size)) - 1, int(end_id))
+            docs.append(
+                {
+                    "job_id": base_job_id,
+                    "lane_id": int(clone_channel_id),
+                    "lane_group": "clone",
+                    "chat_type": chat_type,
+                    "account_id": int(account_id),
+                    "main_channel_id": int(main_channel_id),
+                    "mode": "ordered",
+                    "source": int(main_channel_id),
+                    "source_title": main_title,
+                    "caption": None,
+                    "auto_pin": bool(auto_pin),
+                    "chunk_index": idx,
+                    "from_id": s,
+                    "to_id": e,
+                    "msg_ids": list(range(s, e + 1)),
+                    "status": "pending",
+                    "worker_id": None,
+                    "lease_until": None,
+                    "attempts": 0,
+                    "sent_msg_ids": [],
+                    "failed_msg_ids": [],
+                    "pin_ok": 0,
+                    "pin_failed": 0,
+                    "pin_error": None,
+                    "error": None,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+            idx += 1
+        if docs:
+            await self._retry("insert_clone_lane_chunks", lambda: self.lane_chunks.insert_many(docs))
+        return len(docs)
+
+    async def cancel_clone_lane_chunks(self, clone_channel_id: int) -> int:
+        """Delete pending clone_lane chunks for clone_channel_id (e.g. pause/unlink/remove)."""
+        res = await self._retry(
+            "cancel_clone_lane_chunks",
+            lambda: self.lane_chunks.delete_many(
+                {"lane_group": "clone", "lane_id": int(clone_channel_id), "status": "pending"}
+            ),
+        )
+        return int(res.deleted_count)
+
+    # ------------------------------------------------------------------
+    # Clone Sync State Machine (clone_links)
+    # ------------------------------------------------------------------
+    async def upsert_clone_link(
+        self,
+        *,
+        account_id: int,
+        main_channel_id: int,
+        main_title: str,
+        clone_channel_id: int,
+        clone_title: str,
+        state: str = "creating",
+        cursor_main_id: int = 0,
+        head_main_id: int = 0,
+    ) -> dict[str, Any]:
+        """Insert or update a clone_links record keyed by clone_channel_id."""
+        now = utcnow()
+        cid = int(clone_channel_id)
+        return await self._retry(
+            "upsert_clone_link",
+            lambda: self.clone_links.find_one_and_update(
+                {"clone_channel_id": cid},
+                {
+                    "$set": {
+                        "account_id": int(account_id),
+                        "main_channel_id": int(main_channel_id),
+                        "main_title": main_title,
+                        "clone_title": clone_title,
+                        "state": state,
+                        "cursor_main_id": int(cursor_main_id),
+                        "head_main_id": int(head_main_id),
+                        "total": int(head_main_id),
+                        "updated_at": now,
+                    },
+                    "$setOnInsert": {
+                        "clone_channel_id": cid,
+                        "copied": 0,
+                        "error_reason": None,
+                        "approve_only": False,
+                        "created_at": now,
+                    },
+                },
+                upsert=True,
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+
+    async def get_clone_link(self, clone_channel_id: int) -> dict[str, Any] | None:
+        """Fetch clone_links row by clone_channel_id."""
+        return await self._retry(
+            "get_clone_link",
+            lambda: self.clone_links.find_one({"clone_channel_id": int(clone_channel_id)}),
+        )
+
+    async def list_clone_links(
+        self,
+        account_id: int | None = None,
+        *,
+        states: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return clone_links rows filtered optionally by account_id and/or state list."""
+        query: dict[str, Any] = {}
+        if account_id is not None:
+            query["account_id"] = int(account_id)
+        if states is not None:
+            query["state"] = {"$in": list(states)}
+        return await self._retry(
+            "list_clone_links",
+            lambda: self.clone_links.find(query).sort("clone_title", ASCENDING).to_list(length=None),
+        )
+
+    async def list_clone_links_page(
+        self,
+        account_id: int,
+        page: int,
+        page_size: int = 8,
+    ) -> tuple[list[dict[str, Any]], int, int, int]:
+        """Return (clones_on_page, clamped_page, total_pages, total_count) for account_id."""
+        all_docs = await self.list_clone_links(account_id=account_id)
+        total = len(all_docs)
+        total_pages = max(1, (total + page_size - 1) // page_size)
+        clamped = max(0, min(page, total_pages - 1))
+        start = clamped * page_size
+        return all_docs[start : start + page_size], clamped, total_pages, total
+
+    async def update_clone_link(self, clone_channel_id: int, **fields: Any) -> dict[str, Any] | None:
+        """Update arbitrary fields on clone_links row keyed by clone_channel_id."""
+        upd = dict(fields)
+        upd["updated_at"] = utcnow()
+        return await self._retry(
+            "update_clone_link",
+            lambda: self.clone_links.find_one_and_update(
+                {"clone_channel_id": int(clone_channel_id)},
+                {"$set": upd},
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+
+    async def bump_clone_head(self, main_channel_id: int, latest_msg_id: int) -> int:
+        """Advance head_main_id (and downgrade live -> catching_up if new msgs arrived) for clones of main."""
+        mid = int(latest_msg_id)
+        if mid <= 0:
+            return 0
+        links = await self._retry(
+            "find_clones_for_head_bump",
+            lambda: self.clone_links.find(
+                {
+                    "main_channel_id": int(main_channel_id),
+                    "state": {"$in": ["creating", "promoting", "catching_up", "live", "paused"]},
+                }
+            ).to_list(length=None),
+        )
+        updated = 0
+        now = utcnow()
+        for lnk in links:
+            cur_head = int(lnk.get("head_main_id") or 0)
+            if mid > cur_head:
+                cur_cursor = int(lnk.get("cursor_main_id") or 0)
+                cur_state = str(lnk.get("state") or "catching_up")
+                new_state = "catching_up" if (cur_state == "live" and mid > cur_cursor) else cur_state
+                await self._retry(
+                    "bump_one_clone_head",
+                    lambda cid=lnk["clone_channel_id"], ns=new_state: self.clone_links.update_one(
+                        {"clone_channel_id": cid},
+                        {
+                            "$set": {
+                                "head_main_id": mid,
+                                "total": mid,
+                                "state": ns,
+                                "updated_at": now,
+                            }
+                        },
+                    ),
+                )
+                updated += 1
+        return updated
+
+    async def advance_clone_cursor(
+        self,
+        clone_channel_id: int,
+        new_cursor: int,
+        copied_delta: int = 0,
+    ) -> dict[str, Any] | None:
+        """Advance cursor_main_id up to confirmed chunk boundary and promote catching_up -> live when level."""
+        lnk = await self.get_clone_link(clone_channel_id)
+        if lnk is None:
+            return None
+        cur_cursor = int(lnk.get("cursor_main_id") or 0)
+        head = int(lnk.get("head_main_id") or 0)
+        next_cursor = max(cur_cursor, int(new_cursor))
+        cur_state = str(lnk.get("state") or "catching_up")
+        next_state = cur_state
+        if cur_state == "catching_up" and next_cursor >= head:
+            next_state = "live"
+        elif cur_state == "live" and next_cursor < head:
+            next_state = "catching_up"
+        return await self._retry(
+            "advance_clone_cursor",
+            lambda: self.clone_links.find_one_and_update(
+                {"clone_channel_id": int(clone_channel_id)},
+                {
+                    "$set": {
+                        "cursor_main_id": next_cursor,
+                        "state": next_state,
+                        "updated_at": utcnow(),
+                    },
+                    "$inc": {"copied": int(copied_delta)},
+                },
+                return_document=ReturnDocument.AFTER,
+            ),
+        )
+
+    async def delete_clone_link(self, clone_channel_id: int) -> None:
+        """Delete a clone_links record without deleting the Telegram channel."""
+        await self._retry(
+            "delete_clone_link",
+            lambda: self.clone_links.delete_one({"clone_channel_id": int(clone_channel_id)}),
+        )

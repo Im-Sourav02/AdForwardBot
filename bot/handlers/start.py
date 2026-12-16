@@ -76,7 +76,8 @@ def register_start_and_router_handlers(app: Client, ctx: AppContext) -> None:
 
     # Check admin status on EVERY private message (even when idle) and route active flows.
     @app.on_message(
-        filters.private & ~filters.command(["start", "cancel", "stop", "forward", "delete", "login", "logout", "approveonly"]),
+        filters.private
+        & ~filters.command(["start", "cancel", "stop", "forward", "delete", "login", "logout", "approveonly", "logs"]),
         group=1,
     )
     async def on_private_input(_client: Client, message: Message) -> None:

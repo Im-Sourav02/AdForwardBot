@@ -16,7 +16,7 @@ from bot.db import Database
 from bot.services.clients import UserSessionPool, WorkerPool
 from bot.services.logger import LogService
 from bot.ui.sender import edit_ui
-from bot.utils.flood import format_rpc_error, with_flood_wait
+from bot.utils.flood import DestinationRateLimiter, format_rpc_error, with_flood_wait
 from bot.utils.fonts import esc
 
 log = logging.getLogger(__name__)
@@ -77,6 +77,7 @@ class DeletionService:
         self.worker_pool = worker_pool
         self.user_sessions = user_sessions
         self.logger_service = logger_service
+        self._delete_limiter = DestinationRateLimiter(float(config.delete_rate_limit_seconds))
 
     async def summarize_deletion(self, job_id: str) -> DeleteSummary:
         """Aggregate forwarded message IDs (destinations + clones) and completed source IDs."""
@@ -102,6 +103,29 @@ class DeletionService:
                         if m_int not in per_chat_seen[clone_cid]:
                             per_chat_seen[clone_cid].add(m_int)
                             per_chat_ids[clone_cid].append(m_int)
+
+        # Also gather clone message IDs mirrored via the cursor-based clone_lane engine
+        for dest_id, dest_msg_ids in list(per_chat_ids.items()):
+            if not dest_msg_ids:
+                continue
+            dest_msg_set = set(dest_msg_ids)
+            clone_docs = await self.db._retry(
+                "find_clone_chunks_for_delete",
+                lambda d_id=dest_id: self.db.lane_chunks.find(
+                    {"lane_group": "clone", "main_channel_id": int(d_id), "sent_pairs": {"$exists": True, "$ne": []}},
+                    {"lane_id": 1, "account_id": 1, "sent_pairs": 1},
+                ).to_list(length=None),
+            )
+            for cd in clone_docs:
+                cl_cid = int(cd["lane_id"])
+                if cd.get("account_id") is not None:
+                    clone_account_by_chat[cl_cid] = int(cd["account_id"])
+                for pair in cd.get("sent_pairs") or []:
+                    if int(pair.get("main_id", -1)) in dest_msg_set:
+                        cl_mid = int(pair.get("clone_id", 0))
+                        if cl_mid > 0 and cl_mid not in per_chat_seen[cl_cid]:
+                            per_chat_seen[cl_cid].add(cl_mid)
+                            per_chat_ids[cl_cid].append(cl_mid)
 
         source_msg_ids = await self.db.get_completed_source_msg_ids(job_id)
         total_msgs = sum(len(ids) for ids in per_chat_ids.values())
@@ -191,6 +215,7 @@ class DeletionService:
                 )
                 for i in range(0, len(msg_ids), batch_size):
                     batch = msg_ids[i : i + batch_size]
+                    await self._delete_limiter.wait(chat_id)
                     ok, _ = await self._delete_batch_with_fallback(chat_id, batch, candidates)
                     if ok:
                         result.copied_deleted += len(batch)
@@ -202,7 +227,6 @@ class DeletionService:
                         f"<b>Deleting Forwarded Messages</b>\n\nProgress: <code>{processed} / {total}</code> ({pct}%)",
                         force=(processed == total),
                     )
-                    await asyncio.sleep(self.config.delete_batch_delay_seconds)
 
         # 2. Source Messages (done chunks across all destinations only)
         if delete_source and summary is not None:
@@ -223,6 +247,7 @@ class DeletionService:
                 )
                 for i in range(0, len(src_ids), batch_size):
                     batch = src_ids[i : i + batch_size]
+                    await self._delete_limiter.wait(source_id)
                     ok, err = await self._delete_batch_with_fallback(source_id, batch, src_candidates)
                     if ok:
                         result.source_deleted += len(batch)
@@ -236,7 +261,6 @@ class DeletionService:
                         f"<b>Deleting Source Messages</b>\n\nProgress: <code>{processed_s} / {len(src_ids)}</code> ({pct}%)",
                         force=(processed_s == len(src_ids)),
                     )
-                    await asyncio.sleep(self.config.delete_batch_delay_seconds)
 
         # 3. Forward Details (always last because message IDs live in chunks)
         if delete_details:

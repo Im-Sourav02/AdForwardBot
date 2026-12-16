@@ -27,6 +27,9 @@ services:
       - .env
     environment:
       MONGO_URI: mongodb://mongo:27017
+    volumes:
+      - bot_logs:/app/logs
 
 volumes:
   mongo_data:
+  bot_logs:

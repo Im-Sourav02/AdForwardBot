@@ -42,8 +42,8 @@ async def _show_queue_job_detail(ctx: AppContext, query: CallbackQuery, job_id: 
     creator_label = f"{creator_name} ({creator_id})" if creator_name else str(creator_id)
 
     eta_val = job.get("eta_seconds")
+    sender = str(job.get("sender") or "bots")
     if eta_val is None:
-        sender = str(job.get("sender") or "bots")
         workers = await ctx.db.list_bots(enabled_only=True) if sender == "bots" else []
         eta_val = estimate_job_eta_seconds(
             msg_count=abs(int(job["last_id"]) - int(job["first_id"])) + 1,
@@ -51,10 +51,22 @@ async def _show_queue_job_detail(ctx: AppContext, query: CallbackQuery, job_id: 
             sender=sender,
             config=ctx.config,
             worker_count=max(1, len(workers)),
+            is_restricted=bool(job.get("is_restricted", False)),
         )
     eta_text = format_duration(float(eta_val))
+    bots_in_use_text: str | None = None
+    if sender == "bots" and hasattr(ctx.engine, "get_bots_in_use"):
+        in_use, healthy_total = await ctx.engine.get_bots_in_use(job_id=job_id)
+        bots_in_use_text = f"{in_use}/{healthy_total}"
 
-    text, markup = queue_job_detail_menu(job, dest_titles, done_chunks, creator_label, eta_text=eta_text)
+    text, markup = queue_job_detail_menu(
+        job,
+        dest_titles,
+        done_chunks,
+        creator_label,
+        eta_text=eta_text,
+        bots_in_use_text=bots_in_use_text,
+    )
     await edit_ui(query, text, reply_markup=markup)
     return True
 

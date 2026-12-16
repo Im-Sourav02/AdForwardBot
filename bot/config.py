@@ -73,13 +73,22 @@ class Config:
     worker_cooldown_seconds: int = 60
     worker_cooldown: int | None = None
     userbot_send_interval: float = 60.0
+    userbot_plain_interval: float = 10.0
+    userbot_restricted_per_min: float = 10.0
     worker_lease_seconds: int = 300
     chunk_lease_seconds: int | None = None
     channel_create_delay_seconds: float = 45.0
     channel_create_interval: float | None = None
     channel_create_max_attempts: int = 5
     promote_interval: float = 3.0
-    pin_rate_limit_seconds: float = 3.0
+    lane_start_rate: float = 0.7
+    lane_max_rate_channel: float = 1.0
+    lane_max_rate_group: float = 0.33
+    lane_min_rate: float = 0.2
+    lane_global_rate: float = 25.0
+    lane_max_bots: int = 2
+    pin_rate_limit_seconds: float = 6.0
+    pin_coalesce: bool = True
     account_status_refresh_seconds: float = 5.0
     account_status_timeout_seconds: float = 600.0
     restricted_delay_seconds: float = 2.0
@@ -97,6 +106,9 @@ class Config:
     setup_timeout_seconds: float = 300.0
     config_workers_timeout_seconds: float = 300.0
     tmp_download_dir: Path = Path("tmp_downloads")
+    log_file_path: Path = Path("logs/bot.log")
+    log_max_bytes: int = 5 * 1024 * 1024
+    log_backup_count: int = 3
 
     @property
     def effective_worker_chunk_size(self) -> int:
@@ -175,13 +187,22 @@ class Config:
             worker_cooldown_seconds=max(1, worker_cd),
             worker_cooldown=max(1, worker_cd),
             userbot_send_interval=max(0.0, _float_env("USERBOT_SEND_INTERVAL", 60.0)),
+            userbot_plain_interval=max(0.0, _float_env("USERBOT_PLAIN_INTERVAL", 10.0)),
+            userbot_restricted_per_min=max(1.0, _float_env("USERBOT_RESTRICTED_PER_MIN", 10.0)),
             worker_lease_seconds=max(5, chunk_lease),
             chunk_lease_seconds=max(5, chunk_lease),
             channel_create_delay_seconds=max(0.0, create_int),
             channel_create_interval=max(0.0, create_int),
             channel_create_max_attempts=max(1, _int_env("CHANNEL_CREATE_MAX_ATTEMPTS", 5)),
             promote_interval=max(0.0, _float_env("PROMOTE_INTERVAL", 3.0)),
-            pin_rate_limit_seconds=max(0.0, _float_env("PIN_RATE_LIMIT_SECONDS", 3.0)),
+            lane_start_rate=max(0.1, _float_env("LANE_START_RATE", 0.7)),
+            lane_max_rate_channel=max(0.2, _float_env("LANE_MAX_RATE_CHANNEL", 1.0)),
+            lane_max_rate_group=max(0.2, _float_env("LANE_MAX_RATE_GROUP", 0.33)),
+            lane_min_rate=max(0.05, _float_env("LANE_MIN_RATE", 0.2)),
+            lane_global_rate=max(1.0, _float_env("LANE_GLOBAL_RATE", 25.0)),
+            lane_max_bots=max(1, _int_env("LANE_MAX_BOTS", 2)),
+            pin_rate_limit_seconds=max(0.0, _float_env("PIN_RATE_LIMIT_SECONDS", 6.0)),
+            pin_coalesce=_bool_env("PIN_COALESCE", True),
             account_status_refresh_seconds=max(1.0, _float_env("ACCOUNT_STATUS_REFRESH_SECONDS", 5.0)),
             account_status_timeout_seconds=max(10.0, _float_env("ACCOUNT_STATUS_TIMEOUT_SECONDS", 600.0)),
             restricted_delay_seconds=max(0.5, _float_env("RESTRICTED_DELAY_SECONDS", 2.0)),
@@ -199,4 +220,7 @@ class Config:
             setup_timeout_seconds=max(5.0, _float_env("SETUP_TIMEOUT_SECONDS", 300.0)),
             config_workers_timeout_seconds=max(5.0, _float_env("CONFIG_WORKERS_TIMEOUT_SECONDS", 300.0)),
             tmp_download_dir=Path(os.getenv("TMP_DOWNLOAD_DIR", "tmp_downloads").strip() or "tmp_downloads"),
+            log_file_path=Path(os.getenv("LOG_FILE_PATH", "logs/bot.log").strip() or "logs/bot.log"),
+            log_max_bytes=max(1024, _int_env("LOG_MAX_BYTES", 5 * 1024 * 1024)),
+            log_backup_count=max(1, _int_env("LOG_BACKUP_COUNT", 3)),
         )

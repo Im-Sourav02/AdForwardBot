@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from pyrogram import Client, idle
 
@@ -14,15 +16,18 @@ from bot.handlers.accounts import register_account_handlers
 from bot.handlers.admins import register_admin_handlers
 from bot.handlers.approve_only import register_approve_only_handlers
 from bot.handlers.channels import register_channel_handlers
+from bot.handlers.clone_channels import register_clone_channel_handlers
 from bot.handlers.config_workers import register_config_workers_handlers
 from bot.handlers.delete import register_delete_handlers
 from bot.handlers.forward import register_forward_handlers
+from bot.handlers.logs import register_log_handlers
 from bot.handlers.queue import register_queue_handlers
 from bot.handlers.settings import register_settings_handlers
 from bot.handlers.setup import register_setup_handlers
 from bot.handlers.standalone_delete import register_standalone_delete_handlers
 from bot.handlers.start import register_start_and_router_handlers
 from bot.handlers.userbots import register_userbot_handlers
+from bot.security import SecretRedactionFilter
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,9 +36,43 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 
+def configure_logging(config: Config) -> None:
+    """Configure console + 5MBx3 rotating file logging with mandatory secret redaction."""
+    fmt = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    formatter = logging.Formatter(fmt)
+    redactor = SecretRedactionFilter()
+
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+
+    log_path = Path(config.log_file_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Avoid adding duplicate rotating file handlers across repeated calls
+    has_rfh = any(isinstance(h, RotatingFileHandler) for h in root.handlers)
+    if not has_rfh:
+        file_handler = RotatingFileHandler(
+            str(log_path),
+            maxBytes=int(config.log_max_bytes),
+            backupCount=int(config.log_backup_count),
+            encoding="utf-8",
+        )
+        file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(formatter)
+        file_handler.addFilter(redactor)
+        root.addHandler(file_handler)
+
+    for handler in root.handlers:
+        if not any(isinstance(f, SecretRedactionFilter) for f in handler.filters):
+            handler.addFilter(redactor)
+    if not any(isinstance(f, SecretRedactionFilter) for f in root.filters):
+        root.addFilter(redactor)
+
+
 async def run_bot() -> None:
     """Boot the manager bot, worker fleet, user sessions, background queues, and resume jobs."""
     config = Config.from_env()
+    configure_logging(config)
     db = Database.connect(config.mongo_uri, config.mongo_db_name)
     try:
         await db.ping()
@@ -57,12 +96,14 @@ async def run_bot() -> None:
     register_start_and_router_handlers(manager, ctx)
     register_channel_handlers(manager, ctx)
     register_account_handlers(manager, ctx)
+    register_clone_channel_handlers(manager, ctx)
     register_settings_handlers(manager, ctx)
     register_admin_handlers(manager, ctx)
     register_setup_handlers(manager, ctx)
     register_userbot_handlers(manager, ctx)
     register_config_workers_handlers(manager, ctx)
     register_approve_only_handlers(manager, ctx)
+    register_log_handlers(manager, ctx)
     register_queue_handlers(manager, ctx)
     register_forward_handlers(manager, ctx)
     register_delete_handlers(manager, ctx)
@@ -74,7 +115,9 @@ async def run_bot() -> None:
     await ctx.worker_pool.start_all()
     await ctx.user_sessions.start_all()
     await ctx.logger_service.start()
+    await ctx.engine.start_lane_pool()
     await ctx.queue_service.start()
+    await ctx.clone_sync.start()
     await ctx.backup_service.start()
 
     resumed = await ctx.forwarder.resume_unfinished_jobs()
@@ -90,7 +133,9 @@ async def run_bot() -> None:
                 watcher.cancel()
         ctx._status_watchers.clear()
         await ctx.forwarder.stop_all()
+        await ctx.clone_sync.stop()
         await ctx.backup_service.stop()
+        await ctx.engine.stop_lane_pool()
         await ctx.queue_service.stop()
         await ctx.logger_service.stop()
         await ctx.worker_pool.stop_all()

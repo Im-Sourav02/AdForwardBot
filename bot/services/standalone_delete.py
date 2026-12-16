@@ -252,8 +252,8 @@ class StandaloneDeleteService:
                     break
 
                 client, c_label = clients[idx % len(clients)]
-                limiter_key = id(client)
-                await self._rate_limiter.wait(limiter_key)
+                # Per-chat limiter for delete calls (batches of up to 100, FloodWait-safe)
+                await self._rate_limiter.wait(chat_id)
 
                 if c_key in self._cancelled_keys:
                     result.cancelled = True

@@ -173,12 +173,14 @@ def account_status_menu(
     clone_count: int = 0,
     error_text: str | None = None,
     disable_resume: bool = False,
+    bots_in_use_text: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Build live backup account status screen with Pause/Resume, Remove, and Back."""
+    """Build live backup account status screen with Pause/Resume, Channels, Remove, and Back."""
     uid = int(account["user_id"])
     name = esc(account.get("name") or str(uid))
     uname = account.get("username")
     uname_line = f" (@{uname})" if uname else ""
+    bots_line = f"\nBots in use: <code>{esc(bots_in_use_text)}</code>" if bots_in_use_text else ""
     error_block = f"\nReason: {esc(error_text)}" if error_text else ""
     text = (
         f"<b>Account Status</b>\n\n"
@@ -187,6 +189,7 @@ def account_status_menu(
         f"Now: {esc(now_line)}\n"
         f"Last activity: <code>{esc(last_activity)}</code>\n"
         f"Clone channels: <code>{clone_count}</code>"
+        f"{bots_line}"
         f"{error_block}"
     )
 
@@ -204,7 +207,13 @@ def account_status_menu(
             btn("Pause", f"acc_pause:{uid}", style=ButtonStyle.PRIMARY),
             btn("Remove", f"acc_rm:{uid}", style=ButtonStyle.DANGER),
         ]
-    markup = InlineKeyboardMarkup([row0, [btn("Back", "m:acc")]])
+    markup = InlineKeyboardMarkup(
+        [
+            row0,
+            [btn("Channels", f"acc_ch:{uid}:0", style=ButtonStyle.PRIMARY)],
+            [btn("Back", "m:acc")],
+        ]
+    )
     return text, markup
 
 
@@ -873,6 +882,7 @@ def queue_job_detail_menu(
     done_chunks: int,
     creator_label: str,
     eta_text: str | None = None,
+    bots_in_use_text: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Build detailed view for a running, queued, or paused job."""
     first_link = _build_post_link(job, int(job["first_id"]))
@@ -892,6 +902,7 @@ def queue_job_detail_menu(
         else f"\nMode: <b>{esc(str(job.get('mode') or 'fast').title())}</b>"
     )
     eta_line = f"\nEstimated time: <code>~{esc(eta_text)}</code>" if eta_text else ""
+    bots_line = f"\nBots in use: <code>{esc(bots_in_use_text)}</code>" if bots_in_use_text else ""
     total_chunks = int(job.get("total_chunks") or 0)
     text = (
         f"<b>Job Details</b>\n\n"
@@ -900,7 +911,8 @@ def queue_job_detail_menu(
         f"Status: <b>{esc(status_label)}</b>"
         f"{mode_line}"
         f"{eta_line}\n"
-        f"Progress: <code>{done_chunks}/{total_chunks}</code> chunks\n"
+        f"Progress: <code>{done_chunks}/{total_chunks}</code> chunks"
+        f"{bots_line}\n"
         f"Created by: <b>{esc(creator_label)}</b>"
     )
     action_btn = (
@@ -1208,3 +1220,259 @@ def approve_only_confirm_menu(
         "themselves, so run /approveonly again after creating new links."
     )
     return "\n".join(lines), approve_only_confirm_keyboard(apply_to_invites)
+
+
+# ------------------------------------------------------------------
+# Account > Channels (Clone Sync Management Menus)
+# ------------------------------------------------------------------
+def account_clones_menu(
+    account: dict[str, Any],
+    clones: list[dict[str, Any]],
+    page: int,
+    total_pages: int,
+    total_count: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """List clone channels owned by a backup account (8 per page + pager)."""
+    uid = int(account["user_id"])
+    acc_name = esc(account.get("name") or str(uid))
+    text = (
+        f"<b>Clone Channels</b>\n\n"
+        f"Account: <b>{acc_name}</b>\n"
+        f"Total clones: <code>{total_count}</code>"
+    )
+    if not clones:
+        text += "\n\nNo clone channels found for this account."
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for cl in clones:
+        cid = int(cl["clone_channel_id"])
+        title = cl.get("clone_title") or str(cid)
+        st = str(cl.get("state") or "")
+        suffix = " (Unlinked)" if st == "unlinked" else (" (Paused)" if st == "paused" else "")
+        rows.append([btn(_truncate_label(f"{title}{suffix}"), f"cl:{cid}")])
+
+    if total_pages > 1:
+        prev_page = max(0, page - 1)
+        next_page = min(total_pages - 1, page + 1)
+        rows.append(
+            [
+                btn("◀", f"acc_ch:{uid}:{prev_page}"),
+                btn(f"{page + 1}/{total_pages}", "noop"),
+                btn("▶", f"acc_ch:{uid}:{next_page}"),
+            ]
+        )
+
+    rows.append([btn("Back", f"acc:{uid}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def clone_detail_menu(
+    clone: dict[str, Any],
+    *,
+    eta_text: str | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build detailed Clone channel status screen with Level, ETA, State, Unlink/Link, Mode, Remove."""
+    aid = int(clone["account_id"])
+    cid = int(clone["clone_channel_id"])
+    cname = esc(clone.get("clone_title") or str(cid))
+    state = str(clone.get("state") or "live")
+    main_cid = clone.get("main_channel_id")
+    main_title = esc(clone.get("main_title") or (str(main_cid) if main_cid else "None"))
+
+    cursor = int(clone.get("cursor_main_id") or 0)
+    head = int(clone.get("head_main_id") or 0)
+    remaining = max(0, head - cursor)
+
+    state_map = {
+        "live": "Live",
+        "catching_up": "Catching up",
+        "paused": "Paused",
+        "creating": "Creating",
+        "promoting": "Promoting",
+        "unlinked": "Unlinked",
+    }
+    if state == "error":
+        reason = esc(clone.get("error_reason") or "Unknown error")
+        state_line = f"Error: {reason}"
+    else:
+        state_line = state_map.get(state, state.title())
+
+    linked_line = (
+        f"Linked with: <b>{main_title}</b> (<code>{int(main_cid)}</code>)"
+        if main_cid and state != "unlinked"
+        else "Linked with: <b>Unlinked</b>"
+    )
+    if state == "unlinked":
+        level_line = "Level: <code>N/A</code>"
+        fwd_line = ""
+    elif remaining <= 0:
+        level_line = "Level: <b>Same</b>"
+        fwd_line = ""
+    else:
+        level_line = f"Level: <b>Under <code>{remaining}</code> messages</b>"
+        eta_disp = eta_text or "..."
+        fwd_line = (
+            f"\nForwarding now at message <code>{cursor}</code> to <code>{cid}</code>, "
+            f"ETA <code>{esc(eta_disp)}</code>"
+        )
+
+    text = (
+        f"<b>Clone Channel Status</b>\n\n"
+        f"Clone: <b>{cname}</b> (<code>{cid}</code>)\n"
+        f"{linked_line}\n"
+        f"{level_line}"
+        f"{fwd_line}\n"
+        f"State: <b>{state_line}</b>"
+    )
+
+    if state == "unlinked":
+        rows = [
+            [btn("Link to a channel", f"cl_link:{cid}", style=ButtonStyle.PRIMARY)],
+            [
+                btn("Channel Mode", f"cl_mode:{cid}", style=ButtonStyle.PRIMARY),
+                btn("Remove", f"cl_rm:{cid}", style=ButtonStyle.DANGER),
+            ],
+            [btn("Back", f"acc_ch:{aid}:0")],
+        ]
+    else:
+        rows = [
+            [
+                btn("Unlink", f"cl_unlink:{cid}", style=ButtonStyle.DANGER),
+                btn("Channel Mode", f"cl_mode:{cid}", style=ButtonStyle.PRIMARY),
+            ],
+            [btn("Remove", f"cl_rm:{cid}", style=ButtonStyle.DANGER)],
+            [btn("Back", f"acc_ch:{aid}:0")],
+        ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+def clone_unlink_confirm_menu(clone: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation before unlinking a clone channel."""
+    cid = int(clone["clone_channel_id"])
+    cname = esc(clone.get("clone_title") or str(cid))
+    main_title = esc(clone.get("main_title") or str(clone.get("main_channel_id") or ""))
+    text = (
+        f"<b>Unlink Clone Channel?</b>\n\n"
+        f"Sure? Syncing between <b>{cname}</b> and <b>{main_title}</b> will stop. "
+        "Both Telegram channels will remain intact."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"cl_unlink_yes:{cid}", style=ButtonStyle.DANGER),
+                btn("Cancel", f"cl:{cid}"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def clone_relink_channels_menu(
+    clone: dict[str, Any],
+    channels: list[dict[str, Any]],
+) -> tuple[str, InlineKeyboardMarkup]:
+    """List saved destination channels so the user can relink an unlinked clone."""
+    cid = int(clone["clone_channel_id"])
+    cname = esc(clone.get("clone_title") or str(cid))
+    text = (
+        f"<b>Link Clone Channel</b>\n\n"
+        f"Clone: <b>{cname}</b> (<code>{cid}</code>)\n"
+        "Select a saved destination channel to link:"
+    )
+    if not channels:
+        text += "\n\nNo saved destination channels available."
+    rows: list[list[InlineKeyboardButton]] = []
+    for ch in channels[:24]:
+        mid = int(ch["channel_id"])
+        title = _truncate_label(ch.get("title") or str(mid))
+        rows.append([btn(title, f"cl_pick:{cid}:{mid}")])
+    rows.append([btn("Back", f"cl:{cid}")])
+    return text, InlineKeyboardMarkup(rows)
+
+
+def clone_relink_strategy_menu(
+    clone: dict[str, Any],
+    main_channel: dict[str, Any],
+    head_id: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Ask whether to copy old messages [Level it up] or only stream future messages [Skip Leveling]."""
+    cid = int(clone["clone_channel_id"])
+    cname = esc(clone.get("clone_title") or str(cid))
+    mname = esc(main_channel.get("title") or str(main_channel["channel_id"]))
+    text = (
+        f"<b>Choose Sync Strategy</b>\n\n"
+        f"Clone: <b>{cname}</b>\n"
+        f"Target: <b>{mname}</b> (latest message ID: <code>{head_id}</code>)\n\n"
+        "• Level it up: copy all old messages from the destination to catch up.\n"
+        "• Skip Leveling: mark as current and forward only new real-time messages."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [btn("Level it up", f"cl_level:{cid}", style=ButtonStyle.PRIMARY)],
+            [btn("Skip Leveling", f"cl_skip:{cid}", style=ButtonStyle.SUCCESS)],
+            [btn("Cancel", f"cl:{cid}", style=ButtonStyle.DANGER)],
+        ]
+    )
+    return text, markup
+
+
+def clone_mode_menu(
+    clone: dict[str, Any],
+    approve_only: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Build [Channel Mode] screen with single-clone Approve new members ON/OFF toggle."""
+    cid = int(clone["clone_channel_id"])
+    cname = esc(clone.get("clone_title") or str(cid))
+    text = (
+        f"<b>Channel Mode</b>\n\n"
+        f"Clone: <b>{cname}</b> (<code>{cid}</code>)\n"
+        "Runs using this backup account's own session only."
+    )
+    label = f"Approve new members: {'ON' if approve_only else 'OFF'}"
+    markup = InlineKeyboardMarkup(
+        [
+            [toggle_btn(label, approve_only, f"cl_apr:{cid}")],
+            [btn("Back", f"cl:{cid}")],
+        ]
+    )
+    return text, markup
+
+
+def clone_mode_off_confirm_menu(clone: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Ask 'Sure?' before disabling Approve new members on a clone channel."""
+    cid = int(clone["clone_channel_id"])
+    cname = esc(clone.get("clone_title") or str(cid))
+    text = (
+        f"<b>Disable Approve New Members?</b>\n\n"
+        f"Sure? This turns OFF join approval on <b>{cname}</b> (<code>{cid}</code>) "
+        "and reverts existing invite links."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"cl_apr:{cid}", style=ButtonStyle.DANGER),
+                btn("Cancel", f"cl_mode:{cid}"),
+            ]
+        ]
+    )
+    return text, markup
+
+
+def clone_remove_confirm_menu(clone: dict[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Build 'Sure?' confirmation before deleting a clone mapping."""
+    cid = int(clone["clone_channel_id"])
+    cname = esc(clone.get("clone_title") or str(cid))
+    text = (
+        f"<b>Remove Clone Mapping?</b>\n\n"
+        f"Sure? Syncing will stop and <b>{cname}</b> (<code>{cid}</code>) will be removed "
+        "from MongoDB. The Telegram channel itself will NOT be deleted."
+    )
+    markup = InlineKeyboardMarkup(
+        [
+            [
+                btn("Yes", f"cl_rm_yes:{cid}", style=ButtonStyle.DANGER),
+                btn("Cancel", f"cl:{cid}"),
+            ]
+        ]
+    )
+    return text, markup

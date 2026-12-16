@@ -49,6 +49,7 @@ class ChannelQueueService:
         self.manager_client = manager_client
         self.logger_service = logger_service
         self.backup_service = backup_service
+        self.clone_sync: Any = None
 
         self._account_tasks: dict[int, asyncio.Task[None]] = {}
         self._account_wake: dict[int, asyncio.Event] = {}
@@ -63,6 +64,7 @@ class ChannelQueueService:
         manager_client: Client | None = None,
         logger_service: Any | None = None,
         backup_service: Any | None = None,
+        clone_sync: Any | None = None,
     ) -> None:
         """Attach runtime services lazily when constructed before AppContext finishes."""
         if manager_client is not None:
@@ -71,6 +73,8 @@ class ChannelQueueService:
             self.logger_service = logger_service
         if backup_service is not None:
             self.backup_service = backup_service
+        if clone_sync is not None:
+            self.clone_sync = clone_sync
 
     def list_account_tasks(self) -> dict[int, asyncio.Task[None]]:
         """Return active per-account asyncio tasks registered in the task registry."""
@@ -235,6 +239,8 @@ class ChannelQueueService:
             total=total,
             now_text="Paused",
         )
+        if self.clone_sync is not None:
+            await self.clone_sync.pause_account_clones(aid)
         return acc
 
     async def resume_account(self, account_id: int) -> tuple[bool, str]:
@@ -322,6 +328,8 @@ class ChannelQueueService:
         )
         if done < total:
             self.ensure_account_task(aid)
+        if self.clone_sync is not None:
+            await self.clone_sync.resume_account_clones(aid)
         if self.backup_service is not None:
             self.backup_service.trigger_mirror()
         return True, "Account resumed."
@@ -518,6 +526,19 @@ class ChannelQueueService:
             await self.db.set_channel_clone(dest_id, account_id, created_id)
             await self.db.mark_channel_queue_done(item_id, created_id)
 
+            main_ch = await self.db.get_channel(dest_id)
+            main_title = str((main_ch.get("title") if main_ch else None) or title)
+            await self.db.upsert_clone_link(
+                account_id=account_id,
+                main_channel_id=dest_id,
+                main_title=main_title,
+                clone_channel_id=created_id,
+                clone_title=title,
+                state="promoting",
+                cursor_main_id=0,
+                head_main_id=0,
+            )
+
             # Promote all enabled worker bots using ONLY this backup account's OWN session
             enabled_bots = await self.db.list_bots(enabled_only=True)
             clone_promote_error: str | None = None
@@ -543,6 +564,11 @@ class ChannelQueueService:
 
             done_after, total_after = await self.db.count_account_channel_queue(account_id)
             if clone_promote_error is not None:
+                await self.db.update_clone_link(
+                    created_id,
+                    state="error",
+                    error_reason=clone_promote_error,
+                )
                 await self.db.upsert_account_task(
                     account_id,
                     "create_channels",
@@ -557,6 +583,17 @@ class ChannelQueueService:
                 )
                 await self._notify_admins_account_error(account_id, acc_name, f"Clone '{title}': {clone_promote_error}")
                 return False
+
+            if self.clone_sync is not None:
+                await self.clone_sync.on_clone_created_and_promoted(
+                    account_id=account_id,
+                    main_channel_id=dest_id,
+                    main_title=main_title,
+                    clone_channel_id=created_id,
+                    clone_title=title,
+                )
+            else:
+                await self.db.update_clone_link(created_id, state="catching_up")
 
             await self.db.upsert_account_task(
                 account_id,

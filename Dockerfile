@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY bot/ ./bot/
 
 RUN useradd --create-home --shell /bin/bash appuser \
-    && mkdir -p /app/tmp_downloads \
+    && mkdir -p /app/tmp_downloads /app/logs \
     && chown -R appuser:appuser /app
 
 USER appuser

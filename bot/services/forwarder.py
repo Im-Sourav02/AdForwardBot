@@ -42,17 +42,22 @@ def estimate_job_eta_seconds(
     sender: str,
     config: Config,
     worker_count: int = 1,
+    is_restricted: bool = False,
 ) -> float:
     """Compute estimated forwarding time from (message count x destinations) / send rate."""
-    total_copies = max(1, int(msg_count)) * max(1, int(dest_count))
-    if sender == "userbot":
-        interval = max(1.0, float(config.userbot_send_interval))
+    m_cnt = max(1, int(msg_count))
+    d_cnt = max(1, int(dest_count))
+    total_copies = m_cnt * d_cnt
+    if sender == "userbot" or is_restricted:
+        if is_restricted:
+            rate = max(1.0, float(config.userbot_restricted_per_min)) / 60.0
+            return float(total_copies) / rate
+        interval = max(1.0, float(config.userbot_plain_interval))
         return float(total_copies) * interval
-    chunk_sz = max(1, config.effective_worker_chunk_size)
-    cooldown = max(1.0, float(config.effective_worker_cooldown))
-    bots_n = max(1, int(worker_count))
-    send_rate = bots_n * (chunk_sz / cooldown)
-    return float(total_copies) / max(1e-6, send_rate)
+    per_lane = max(0.2, float(config.lane_start_rate))
+    active_lanes = min(d_cnt, max(1, int(worker_count)))
+    total_rate = min(float(config.lane_global_rate), active_lanes * per_lane)
+    return float(total_copies) / max(1e-6, total_rate)
 
 
 class ForwarderService:
@@ -245,6 +250,7 @@ class ForwarderService:
                 sender=sender,
                 config=self.config,
                 worker_count=max(1, len(enabled_bots)),
+                is_restricted=is_restricted,
             )
             job = await self.db.create_job_with_chunks(
                 owner_id=owner_id,
@@ -561,6 +567,7 @@ class ForwarderService:
                 t.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self.engine.stop_lane_pool()
 
     async def _clear_start_cancel_button(self, job: dict[str, Any]) -> None:
         """Remove the Cancel button from the 'Forward Job Started' message once done."""

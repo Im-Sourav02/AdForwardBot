@@ -15,6 +15,7 @@ from bot.security import SecretCipher
 from bot.services.approve_only import ApproveOnlyService
 from bot.services.backup import BackupService
 from bot.services.clients import UserSessionPool, WorkerPool
+from bot.services.clone_sync import CloneSyncService
 from bot.services.deletion import DeletionService
 from bot.services.forwarder import ForwarderService
 from bot.services.logger import LogService
@@ -40,6 +41,7 @@ class AppContext:
     user_sessions: UserSessionPool
     promoter: PromoterService
     queue_service: ChannelQueueService
+    clone_sync: CloneSyncService
     backup_service: BackupService
     logger_service: LogService
     engine: WorkerEngine
@@ -102,6 +104,13 @@ class AppContext:
             logger_service=logger_service,
             backup_service=backup_service,
         )
+        clone_sync = CloneSyncService(
+            config=config,
+            db=db,
+            user_sessions=user_sessions,
+            promoter=promoter,
+        )
+        queue_service.attach_runtime(clone_sync=clone_sync)
         engine = WorkerEngine(
             config=config,
             db=db,
@@ -109,7 +118,9 @@ class AppContext:
             user_sessions=user_sessions,
             backup_service=backup_service,
             logger_service=logger_service,
+            clone_sync=clone_sync,
         )
+        engine.attach_clone_sync(clone_sync)
         forwarder = ForwarderService(
             config=config,
             db=db,
@@ -150,6 +161,7 @@ class AppContext:
             user_sessions=user_sessions,
             promoter=promoter,
             queue_service=queue_service,
+            clone_sync=clone_sync,
             backup_service=backup_service,
             logger_service=logger_service,
             engine=engine,

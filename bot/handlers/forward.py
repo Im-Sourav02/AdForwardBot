@@ -50,6 +50,7 @@ async def _compute_preview_eta_text(
     last_id: int,
     dest_count: int,
     sender: str,
+    is_restricted: bool = False,
 ) -> str:
     workers = await ctx.db.list_bots(enabled_only=True) if sender == "bots" else []
     secs = estimate_job_eta_seconds(
@@ -58,6 +59,7 @@ async def _compute_preview_eta_text(
         sender=sender,
         config=ctx.config,
         worker_count=max(1, len(workers)),
+        is_restricted=is_restricted,
     )
     return format_duration(secs)
 
@@ -397,6 +399,7 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
                 last_id=state.data["last_id"],
                 dest_count=len(selected_ids),
                 sender="userbot",
+                is_restricted=bool(state.data.get("is_restricted")),
             )
             text, markup = forward_start_menu(
                 source_title=state.data["source_title"],
@@ -469,6 +472,7 @@ def register_forward_handlers(app: Client, ctx: AppContext) -> None:
             last_id=state.data["last_id"],
             dest_count=len(selected_ids),
             sender=sender,
+            is_restricted=bool(state.data.get("is_restricted")),
         )
 
         text, markup = forward_start_menu(
